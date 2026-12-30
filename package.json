@@ -1,0 +1,21 @@
+{
+  "name": "dsh-nexus",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Remote native coding sessions over system OpenSSH for olumi",
+  "type": "module",
+  "engines": { "node": ">=22.19", "dsh": "0.4.0-rc.1" },
+  "exports": { ".": "./index.js", "./client": "./client.js", "./package.json": "./package.json" },
+  "files": ["*.js", "cordis.patch.yml", "README.md"],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-slots", "@deepseek-ai/dsh-client-ui-renderer", "@deepseek-ai/dsh-client-ui-workspace", "@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-connection"]
+    }
+  },
+  "scripts": { "test": "node --test test/*.test.js", "build": "npm pack --ignore-scripts" },
+  "devDependencies": { "ssh2": "1.17.0" }
+}
