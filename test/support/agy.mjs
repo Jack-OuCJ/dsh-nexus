@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
+import { receipt } from './receipt.mjs'
 
 if (process.argv[2] === '--version') {
   console.log('1.6.2-fixture')
@@ -115,6 +116,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     promptId = id
     text = params.prompt[0].text
     history.turns++
+    receipt('agy', history.turns, history.model, history.effort)
     history.status = 'active'
     writeFileSync(`agy-${sessionId}.json`, JSON.stringify(history))
     if (text === 'uncertain') {

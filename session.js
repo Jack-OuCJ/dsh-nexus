@@ -11,10 +11,12 @@ export class Nexus {
   active = new Map()
   creating = new Set()
   closed = false
+  #choiceOrder = 0
 
   constructor({data, registry, ssh, drivers, save, create, anchor}) {
     Object.assign(this, {data, registry, ssh, drivers, save, create, anchor})
     for (const s of data.sessions) {
+      this.#choiceOrder = Math.max(this.#choiceOrder,s.pendingChoice?.order ?? 0,s.acceptedOrder ?? 0,s.beforeFirst?.order ?? 0)
       for (const t of s.turns) if (t.status === 'running') {
         t.status = 'unknown'
         s.readOnly = unknown
@@ -35,14 +37,31 @@ export class Nexus {
     return {id,projectId,readOnly,readOnlyCode,title,...choice(s),busy:this.active.has(id),hasHistory:s.turns.length > 0}
   }
 
+  // Derive preferences from live candidates, never from a chain of rollback
+  // snapshots. A refusal only withdraws its own candidate, in either order.
+  preferences() {
+    const latest = new Map()
+    for (const s of this.data.sessions) {
+      const candidate = s.pendingChoice?.listed ? s.pendingChoice : s.beforeFirst
+      const order = candidate?.order ?? s.acceptedOrder
+      if (order > (latest.get(s.hostId)?.order ?? 0)) {
+        latest.set(s.hostId,{order,value:candidate?.listed ?? s.accepted})
+      }
+    }
+    return latest
+  }
+
   async dispatch(input) {
     if (this.closed) fail('closed','Nexus 已关闭')
     const {op,id,projectId} = input
     if (op === 'state') {
       const aliases = await this.ssh.aliases()
-      return {aliases,hosts:this.data.hosts,projects:this.data.projects,sessions:this.data.sessions.map(s=>this.summary(s))}
+      const preferences = this.preferences()
+      const hosts = this.data.hosts.map(host=>({...host,lastChoice:preferences.get(host.id)?.value ?? host.lastChoice}))
+      const projects = this.data.projects.map(project=>({...project,lastUsedAt:project.lastUsedAt ?? 0}))
+      return {aliases,hosts,projects,sessions:this.data.sessions.map(s=>this.summary(s))}
     }
-    if (op === 'create') return this.newSession(projectId)
+    if (op === 'create') return this.newSession(projectId,{deferChoice:input.deferChoice === true})
     if (!['session','select','send','stop','answer','resume'].includes(op)) return this.registry.dispatch(input)
     const s = this.data.sessions.find(s=>s.id === id)
     if (!s) fail('missing','未找到此会话')
@@ -66,48 +85,95 @@ export class Nexus {
     }
   }
 
-  async newSession(projectId,selected) {
+  async newSession(projectId,{selected,deferChoice,pending} = {}) {
     if (this.creating.has(projectId)) fail('busy','正在新建会话')
     this.creating.add(projectId)
     try {
       const {host,project} = await this.registry.verify(projectId)
       const id = `nexus-${randomUUID()}`
       const s = {id,projectId,hostId:host.id,path:project.path,turns:[],title:'新会话'}
-      if (selected) Object.assign(s,selected)
-      else if (project.lastChoice) {
-        try { await this.validate(projectId,project.lastChoice); Object.assign(s,project.lastChoice) }
+      const preferred = this.preferences().get(host.id)?.value ?? host.lastChoice ?? project.lastChoice
+      if (!selected && !deferChoice && preferred) {
+        try { await this.validate(projectId,preferred); Object.assign(s,choice(preferred)) }
         catch { /* A stale capability is never a default. */ }
       }
       if (this.closed) fail('closed','Nexus 已关闭')
       await this.create(id)
       if (this.closed) fail('closed','Nexus 已关闭')
+      const previous = project.lastUsedAt
+      project.lastUsedAt = Date.now()
       this.data.sessions.push(s)
-      try { this.save() } catch (error) { this.data.sessions.pop(); throw error }
+      try {
+        if (selected) this.saveChoice(s,selected,pending)
+        else this.save()
+      } catch (error) {
+        this.data.sessions.pop()
+        project.lastUsedAt = previous
+        throw error
+      }
       return {id}
     } finally { this.creating.delete(projectId) }
   }
 
-  async validate(projectId,selected) {
+  async validate(projectId,selected,resetEffort = false) {
     const {assistant,model,effort} = selected
     if (!Object.hasOwn(this.drivers,assistant) || typeof assistant !== 'string') fail('invalid','请选择可用助手')
-    const {models,manual} = await this.registry.dispatch({op:'catalog',projectId,assistant})
+    const {models,manual,defaultEffort} = await this.registry.dispatch({op:'catalog',projectId,assistant,
+      ...(resetEffort && {forModel:model})})
     const match = models.find(m=>m.id === model)
-    const custom = manual && typeof model === 'string' && /^[a-zA-Z0-9][\w.:/@+-]{0,199}$/.test(model)
+    const custom = !models.length && manual === true && typeof model === 'string' && /^[a-zA-Z0-9][\w.:/@+-]{0,199}$/.test(model)
     if ((!match && !custom && (model !== undefined || models.length)) ||
         (effort !== undefined && !match?.efforts?.includes(effort))) fail('rejected','模型或档位已失效，请重新选择。')
     if (this.closed) fail('closed','Nexus 已关闭')
+    if (resetEffort && !match?.efforts?.includes(defaultEffort)) fail('new-session','无法核实原会话的默认推理强度，请另开会话。')
+    return {defaultEffort,manual:custom}
   }
 
   async select(s,input) {
     const selected = choice(input)
     const fresh = s.turns.length && selected.assistant !== s.assistant
     if (fresh && input.confirm !== true) fail('confirm','需要确认新建会话')
-    await this.validate(s.projectId,selected)
-    if (fresh) return this.newSession(s.projectId,selected)
-    const previous = choice(s)
-    Object.assign(s,selected)
-    try { this.save() } catch (error) { Object.assign(s,previous); throw error }
+    const order = ++this.#choiceOrder
+    const {manual} = await this.validate(s.projectId,selected)
+    const pending = {order,listed:manual ? undefined : selected}
+    if (fresh) return this.newSession(s.projectId,{selected,pending})
+    this.saveChoice(s,selected,pending)
     return {id:s.id}
+  }
+
+  saveChoice(s,selected,pending) {
+    const host = this.registry.host(s.hostId)
+    const previous = choice(s)
+    const {beforeFirst,pendingChoice} = s
+    // An unlisted manual ID belongs only to its session until a turn succeeds.
+    if (!s.accepted && !same(previous,selected)) {
+      if (pendingChoice?.listed) s.beforeFirst = pendingChoice
+      else if (!beforeFirst) {
+        const listed = previous.assistant && !pendingChoice ? previous :
+          this.preferences().get(host.id)?.value ?? host.lastChoice ?? this.registry.project(s.projectId).lastChoice
+        if (listed) s.beforeFirst = {listed}
+      }
+    }
+    Object.assign(s,selected,{pendingChoice:pending})
+    try { this.save() } catch (error) {
+      Object.assign(s,previous,{beforeFirst,pendingChoice})
+      throw error
+    }
+  }
+
+  rollbackChoice(s) {
+    const previous = s.accepted ?? s.beforeFirst?.listed
+    // Even a rejected submitted turn binds its assistant. A different one
+    // must go through the same confirmed fork as any other history.
+    if (previous && (!s.turns.length || previous.assistant === s.assistant)) Object.assign(s,choice(previous))
+    delete s.pendingChoice
+    // The previous listed choice can still be the host preference even when
+    // this session is now bound to a different assistant.
+    if (s.beforeFirst?.order) {
+      if (!same(s,previous)) return
+      s.pendingChoice = s.beforeFirst
+    }
+    delete s.beforeFirst
   }
 
   async start(s,work,inspect) {
@@ -130,11 +196,12 @@ export class Nexus {
       if (!['completed','stopped','failed'].includes(status)) fail('unknown',unknown)
       return {status}
     }
-    const actual = await driver.start({nativeId:s.nativeId,model:s.model,effort:s.effort})
+    const effort = s.effort ?? work.defaultEffort
+    const actual = await driver.start({nativeId:s.nativeId,model:s.model,effort})
     signal.throwIfAborted()
     if (!actual.nativeId || typeof actual.nativeId !== 'string' || (s.nativeId && actual.nativeId !== s.nativeId)) fail('history','无法核对原生会话')
     if (this.data.sessions.some(other=>other !== s && key(other) === key({...s,nativeId:actual.nativeId}))) fail('busy','原生会话已被占用')
-    if ((s.model && actual.model && actual.model !== s.model) || (s.effort && actual.effort && actual.effort !== s.effort)) {
+    if ((s.model && actual.model && actual.model !== s.model) || (effort && actual.effort && actual.effort !== effort)) {
       fail('rejected','远端拒绝所选模型或档位')
     }
     return {...actual,executable}
@@ -148,18 +215,20 @@ export class Nexus {
     const selected = choice(s)
     let actual
     try {
-      await this.validate(s.projectId,selected)
+      const resetEffort = s.assistant === 'agy' && s.nativeId && !s.effort && s.accepted?.effort && s.accepted.model === s.model
+      work.defaultEffort = (await this.validate(s.projectId,selected,resetEffort)).defaultEffort
       actual = await this.start(s,work)
     } catch (e) {
       work.controller.signal.throwIfAborted()
-      if (s.accepted) Object.assign(s,choice(s.accepted))
+      this.rollbackChoice(s)
       if (s.nativeId && ['history','identity','unsupported'].includes(e.code)) s.readOnly = '原生会话不可恢复，保留只读记录。'
       this.save()
       throw e
     }
     const t = {id:randomUUID(),nonce,text,...selected,model:actual.model ?? s.model,effort:actual.effort ?? s.effort,
       status:'running',events:[]}
-    const previous = {title:s.title,nativeId:s.nativeId,executable:s.executable}
+    const previous = {title:s.title,nativeId:s.nativeId,executable:s.executable,pendingChoice:s.pendingChoice}
+    if (!s.pendingChoice && !s.acceptedOrder) s.pendingChoice = {order:++this.#choiceOrder}
     s.nativeId = actual.nativeId
     s.executable = actual.executable
     if (!s.turns.length) s.title = text.trim().slice(0,48)
@@ -209,9 +278,13 @@ export class Nexus {
     t.status = status
     // Running and uncertain sessions both lock the requested choice. The turn
     // itself may contain a resolved remote default that wasn't requested.
-    if (status === 'failed') {
-      if (s.accepted) Object.assign(s,choice(s.accepted))
-    } else this.registry.project(s.projectId).lastChoice = s.accepted = choice(s)
+    if (status === 'failed') this.rollbackChoice(s)
+    else {
+      s.accepted = choice(s)
+      if (s.pendingChoice) s.acceptedOrder = s.pendingChoice.order
+      delete s.pendingChoice
+      delete s.beforeFirst
+    }
   }
 
   uncertain(s,t) {

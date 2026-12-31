@@ -38,7 +38,7 @@ function configuration({ configOptions = [], models: native }) {
     return { current: entry.currentValue, options }
   }
   const model = select('model'), level = select('thought_level')
-  const legacy = !model.options.length && native?.availableModels !== undefined
+  const legacy = !model.options.length && native != null
   if (legacy) {
     if (!Array.isArray(native.availableModels)) throw failure('protocol')
     model.current = native.currentModelId
@@ -117,17 +117,24 @@ export async function connect({ open, cwd, emit, signal }) {
     throw error
   }
 
-  async function catalog() {
+  async function catalog({ forModel } = {}) {
     // ACP v1 exposes the catalog on sessions, not initialize. Never probe by
     // loading someone else's history or by sending a prompt.
     const result = await request('session/new', { cwd, mcpServers: [] })
     if (!nonempty(result.sessionId)) throw failure('protocol')
     if (capabilities.sessionCapabilities?.close) await request('session/close', { sessionId: result.sessionId })
-    return { models: configuration(result).models }
+    checkSession(result, result.sessionId)
+    const { models, model, effort } = configuration(result)
+    // Only a fresh session for this exact model can supply its default. The
+    // resumed session's currentValue may be a previous explicit override.
+    if (forModel && forModel === model && models.find(m => m.id === model)?.efforts?.includes(effort)) {
+      return { models, defaultEffort: effort }
+    }
+    return { models }
   }
 
-  function checkSession(info) {
-    if ((info.sessionId != null && info.sessionId !== sessionId) || (info.cwd != null && info.cwd !== cwd)) throw failure('history')
+  function checkSession(info, expected = sessionId) {
+    if ((info.sessionId != null && info.sessionId !== expected) || (info.cwd != null && info.cwd !== cwd)) throw failure('history')
     const status = info.status?.type ?? info.status
     if (status === 'active' || status === 'busy' || status === 'running') throw failure('busy')
     if (status != null && status !== 'idle') throw failure('unknown')

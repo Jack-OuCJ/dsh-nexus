@@ -3,6 +3,7 @@
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { receipt } from './receipt.mjs'
 
 if (process.argv[2] === '--version') {
   console.log('codex-cli 0.174.0-fixture')
@@ -37,7 +38,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (!approval || id !== approval.id) process.exit(2)
     if (result?.decision === 'accept') {
-      if (text === 'approve') appendFileSync('approved', 'ok\n')
+      if (text === 'approve' || text === 'approve-drop') appendFileSync('approved', 'ok\n')
+      if (text === 'approve-drop') process.exit(75) // cut SSH before the terminal event
     } else if (result?.decision !== 'decline') process.exit(3)
     notify('item/agentMessage/delta', { itemId: 'answer', delta: result.decision })
     approval = null
@@ -55,6 +57,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     else if (process.env.MODE === 'bad-error') fail({ toString: 'SECRET' })
     else if (process.env.MODE === 'bad-model') reply({ data: [{ displayName: 'No slug' }] })
     else if (process.env.MODE === 'loop') reply({ data: [], nextCursor: 'loop' })
+    else if (process.env.FIXTURE_HOST === 'build') reply({
+      data: [{ id: 'build', model: 'build-only', displayName: 'Build', supportedReasoningEfforts: [] }],
+      nextCursor: null,
+    })
     else if (!params.cursor) reply({
       data: [{ id: 'first', model: 'fixture-one', displayName: 'One',
         supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }],
@@ -93,6 +99,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     reasoningEffort = params.effort ?? reasoningEffort
     turn = { id: randomUUID(), status: 'inProgress', items: [] }
     thread.turns.push(turn)
+    receipt('codex', thread.turns.length, model, reasoningEffort)
     thread.status.type = 'active'
     save()
     text = params.input[0].text
@@ -133,7 +140,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       for (const req of approval) send({ id: req.id, method: req.method, params: { ...base, ...req.extra } })
       continue
     }
-    if (text === 'approve' || text === 'expired') {
+    if (text === 'approve' || text === 'approve-drop' || text === 'expired') {
       approval = { id: 7, method: 'item/commandExecution/requestApproval', params: {
         threadId: thread.id, turnId: turn.id, itemId: 'write', approvalId: 'request-write',
         command: "printf 'ok\\n' >> approved", cwd, startedAtMs: 1,

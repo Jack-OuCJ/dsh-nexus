@@ -56,7 +56,7 @@ test('H1: remember distinct verified hosts; renaming preserves the binding and d
   assert.ok(studio.id && build.id && studio.id !== build.id)
   await saveHost('studio', { id: studio.id, name: 'Work Mac' })
   assert.deepEqual(registry.host(studio.id), {
-    id: studio.id, name: 'Work Mac', target: 'studio', identity: 'identity:studio', paths: {}, assistants: {},
+    id: studio.id, name: 'Work Mac', target: 'studio', identity: 'identity:studio', paths: {}, assistants: {}, connection: 'ready',
   })
   assert.deepEqual(snapshots.at(-1).hosts, [registry.host(studio.id), build])
 })
@@ -75,6 +75,7 @@ test('H1/H5: invalid edits, changed SSH identities and untrusted hosts leave bin
   await assert.rejects(saveHost('studio', { id }), { code: 'identity' })
   ssh.identify = async () => { throw Object.assign(new Error('Untrusted'), { code: 'host-key' }) }
   await assert.rejects(saveHost('build'), { code: 'host-key' })
+  original.hosts[0].connection = 'identity'
   assert.deepEqual(data, original)
 })
 
@@ -91,6 +92,7 @@ test('H1: verify edits against the pinned identity before connecting; fail close
   ssh.canonical = canonical
   ssh.version = async () => { throw remoteError('host-key') }
   await assert.rejects(dispatch('testHost', { id }), { code: 'host-key' })
+  before.hosts[0].connection = 'host-key'
   assert.deepEqual(data, before)
 })
 
@@ -129,6 +131,53 @@ function endpoint(faults = {}) {
   }
   return { ssh, drivers, active }
 }
+
+test('SPEC-05: independent SSH status survives failed assistant probes and reordered retests', async () => {
+  const faults = { codex: 'missing', claude: 'login', agy: 'unsupported' }
+  const { saveHost, data, dispatch, ssh, snapshots } = fixture(endpoint(faults))
+  await saveHost('studio', { connection: 'forged' })
+  const [{ id }] = data.hosts
+  const status = () => snapshots.at(-1).hosts[0].connection
+  assert.equal(status(), 'ready')
+  const { canonical } = ssh
+  const retest = assistant => dispatch('testHost', { id, assistant })
+  const slow = Promise.withResolvers()
+  ssh.canonical = () => slow.promise
+  const late = retest('claude')
+  ssh.canonical = async () => { throw remoteError('unreachable') }
+  await assert.rejects(retest('codex'), { code: 'unreachable' })
+  assert.equal(status(), 'unreachable')
+  slow.resolve('/home/test')
+  await late
+  assert.equal(status(), 'unreachable')
+  const wait = Promise.withResolvers()
+  ssh.canonical = () => wait.promise
+  const stale = retest('agy')
+  ssh.canonical = canonical
+  await retest('claude')
+  assert.equal(status(), 'ready')
+  wait.reject(remoteError('auth'))
+  await assert.rejects(stale, { code: 'auth' })
+  assert.equal(status(), 'ready')
+  ssh.canonical = async () => { throw remoteError('timeout') }
+  await assert.rejects(retest('agy'), { code: 'timeout' })
+  assert.equal(status(), 'timeout')
+  assert.equal(data.hosts[0].assistants.agy.status, 'unsupported')
+})
+
+test('A2: a timed out version command neither blocks host registration nor disables its other assistants', async () => {
+  const { saveHost, data, dispatch, ssh } = fixture(endpoint())
+  const version = ssh.version
+  ssh.version = (host, key) => key === 'agy' ? Promise.reject(remoteError('timeout')) : version(host, key)
+  await saveHost('studio')
+  const [host] = data.hosts
+  assert.equal(host.connection, 'ready')
+  assert.equal(host.assistants.codex.status, 'ready')
+  assert.equal(host.assistants.agy.status, 'timeout')
+  ssh.version = version
+  await dispatch('testHost', { id: host.id, assistant: 'agy' })
+  assert.equal(host.assistants.agy.status, 'ready')
+})
 
 test('H2/H5: one failed assistant does not hide the others; retest just the corrected command', async () => {
   const faults = { codex: 'missing', claude: 'login', agy: 'unsupported' }
@@ -191,6 +240,25 @@ test('H1/H2: a late rename cannot replace a more recent explicit retest with its
   assert.equal(data.hosts[0].assistants.codex.status, 'login')
 })
 
+test('R4–6: browsing is read-only; confirmed paths return one project and refresh only its recency', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  const { saveHost, data, dispatch, snapshots, ssh } = fixture()
+  await saveHost('studio')
+  const hostId = data.hosts[0].id
+  assert.deepEqual(await dispatch('resolve', { hostId, path: '.' }), { path: '/home/test' })
+  assert.equal(data.projects.length, 0)
+  const input = { hostId, path: '/api', confirmed: true }
+  const first = await dispatch('addProject', input)
+  assert.deepEqual(first, { projectId: data.projects[0].id })
+  assert.equal(snapshots.at(-1).projects[0].lastUsedAt, 1000)
+  t.mock.timers.tick(10)
+  assert.deepEqual(await dispatch('addProject', input), first)
+  assert.equal(snapshots.at(-1).projects[0].lastUsedAt, 1010)
+  ssh.canonical = async () => '/moved'
+  await assert.rejects(dispatch('addProject', input), { code: 'path' })
+  assert.equal(data.projects.length, 1)
+})
+
 test('H3: browse a remote directory and register a canonical path once per host, including concurrent adds', async () => {
   const { saveHost, data, ssh, dispatch, snapshots, registry } = fixture()
   await saveHost('studio')
@@ -200,13 +268,14 @@ test('H3: browse a remote directory and register a canonical path once per host,
   ssh.list = async (host, cwd) => host.target === 'studio' && cwd === '.' ? [path] : []
   ssh.canonical = async (_, cwd) => cwd === '/link' ? path : cwd
   assert.deepEqual(await dispatch('list', { hostId: studio.id, path: '.' }), { paths: [path] })
-  await Promise.all([path, '/link'].map(dir => dispatch('addProject', { hostId: studio.id, path: dir })))
+  const results = await Promise.all([path, '/link'].map(dir => dispatch('addProject', { hostId: studio.id, path: dir })))
   await dispatch('addProject', { hostId: build.id, path })
   const [a, b] = data.projects
   assert.ok(a.id && b.id && a.id !== b.id)
+  assert.deepEqual(results, [{ projectId: a.id }, { projectId: a.id }])
   assert.deepEqual(snapshots.at(-1).projects, [
-    { id: a.id, hostId: studio.id, name: 'api', path },
-    { id: b.id, hostId: build.id, name: 'api', path },
+    { id: a.id, hostId: studio.id, name: 'api', path, lastUsedAt: a.lastUsedAt },
+    { id: b.id, hostId: build.id, name: 'api', path, lastUsedAt: b.lastUsedAt },
   ])
   assert.deepEqual(await registry.verify(a.id), { project: a, host: studio })
   ssh.canonical = async () => '/moved'
@@ -256,17 +325,19 @@ test('H5: replacing a command is blocked when busy, then invalidates only its ex
   await saveHost('studio')
   const { id } = data.hosts[0]
   await dispatch('addProject', { hostId: id, path: '/api' })
+  const lastChoice = data.hosts[0].lastChoice = { assistant: 'codex', model: 'pinned' }
   const projectId = data.projects[0].id
   data.sessions.push(
     { projectId, assistant: 'codex', turns: [{}] },
     { projectId, assistant: 'claude', turns: [{}] },
     { projectId, assistant: 'codex', turns: [] },
   )
-  const update = () => saveHost('studio', { id, paths: { codex: '/opt/codex' } })
+  const update = () => saveHost('studio', { id, paths: { codex: '/opt/codex' }, lastChoice: { assistant: 'agy' } })
   await assert.rejects(update(), { code: 'busy' })
   assert.deepEqual(data.hosts[0].paths, {})
   busy = false
   await update()
+  assert.deepEqual(data.hosts[0].lastChoice, lastChoice)
   assert.ok(data.sessions[0].readOnly)
   assert.ok(!data.sessions[1].readOnly && !data.sessions[2].readOnly)
 })

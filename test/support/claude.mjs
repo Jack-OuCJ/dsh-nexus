@@ -2,6 +2,7 @@
 // Synthetic Claude Code only. No model, shell, account, or network access.
 import { createInterface } from 'node:readline'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { receipt } from './receipt.mjs'
 
 const args = process.argv.slice(2)
 const mode = process.env.MODE
@@ -61,6 +62,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (type === 'user' && message.role === 'user' && session_id) {
     writeFileSync(history, JSON.stringify({ turns: ++turns, cwd }))
+    receipt('claude', turns, option('--model'), option('--effort'))
     post({ type: 'system', subtype: 'init', cwd, model, permissionMode: 'default' })
     prompt = message.content
     if (prompt === 'duplicate') {

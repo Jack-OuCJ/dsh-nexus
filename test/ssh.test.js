@@ -89,6 +89,20 @@ test('A2/A9: resolve real directories without fallback or shell expansion and re
   await assert.rejects(ssh.canonical(host, '.'), { code: 'identity' })
 })
 
+test('R4: the remote home can differ from the login shell working directory', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  const home = join(studio.home, "actual ' home")
+  await mkdir(join(home, 'api'), { recursive: true })
+  studio.env = { HOME: home }
+  assert.equal(await ssh.canonical(host, '.'), home)
+  assert.equal(await ssh.canonical(host, '~/api'), join(home, 'api'))
+  assert.deepEqual(await ssh.list(host, '~'), [join(home, 'api')])
+  studio.env.HOME = ''
+  await assert.rejects(ssh.canonical(host, '.'), { code: 'path' })
+  assert.equal(await ssh.canonical(host, studio.project), studio.project)
+})
+
 test('A9: malformed input cannot silently select a different UTF-8 directory', async t => {
   const { ssh, studio } = await setup(t)
   const host = { target: studio.target, identity: await ssh.identify(studio.target) }

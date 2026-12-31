@@ -8,10 +8,11 @@ const record = value => value && typeof value === 'object' && !Array.isArray(val
 const modelID = value => typeof value === 'string' && /^[a-zA-Z0-9][\w.:/@+-]{0,199}(?:\[1m\])?$/.test(value)
 const level = value => typeof value === 'string' && /^[a-zA-Z0-9][\w-]{0,31}$/.test(value)
 
-function modelList(reply) {
-  if (!record(reply) || !Array.isArray(reply.models ?? [])) throw failure('protocol')
+function modelList(reply, optional = false) {
+  if (optional && record(reply) && reply.models === undefined) return []
+  if (!record(reply) || !Array.isArray(reply.models)) throw failure('protocol')
   const models = new Map()
-  for (const row of reply.models ?? []) {
+  for (const row of reply.models) {
     // Prefer the resolved ID, not aliases such as "default" which cannot be checked verbatim.
     const id = row?.resolvedModel ?? row?.value
     const efforts = row?.supportedEffortLevels ?? []
@@ -93,7 +94,7 @@ export async function connect({ open, cwd, emit, signal }) {
   function control(request) {
     const request_id = randomUUID()
     if (!stream.send({ type: 'control_request', request_id, request })) throw failure('unknown')
-    pending = { ...Promise.withResolvers(), id: request_id, timer: setTimeout(close, 30_000) }
+    pending = { ...Promise.withResolvers(), id: request_id, subtype: request.subtype, timer: setTimeout(close, 30_000) }
     return pending.promise
   }
 
@@ -147,7 +148,12 @@ export async function connect({ open, cwd, emit, signal }) {
       if (!pending || pending.id !== response?.request_id) return
       clearTimeout(pending.timer)
       if (response.subtype === 'success') pending.resolve(response.response)
-      else pending.reject(remoteError(response, 'unsupported'))
+      else if (pending.subtype === 'list_models') {
+        // Only an explicit lack of protocol support permits remote default/manual IDs.
+        const unsupported = response.subtype === 'error' && typeof response.error === 'string' &&
+          /^(?:unknown|unsupported) (?:control )?request(?: type)?:? list_models\.?$/i.test(response.error)
+        pending.reject(remoteError(response, unsupported ? 'unsupported' : 'unknown'))
+      } else pending.reject(remoteError(response, 'unsupported'))
       pending = null
       return
     }
@@ -213,7 +219,7 @@ export async function connect({ open, cwd, emit, signal }) {
       },
     })
     const info = await control({ subtype: 'initialize', promptSuggestions: false })
-    let models = modelList(info)
+    let models = modelList(info, true)
     if (!models.length) {
       try { models = modelList(await control({ subtype: 'list_models' })) }
       catch (error) {

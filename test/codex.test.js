@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempDisposableSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { connect } from '../codex.js'
 
@@ -38,6 +39,20 @@ test('M2/M3: catalog before thread creation uses the model slug and every page o
     { id: 'fixture-one', name: 'One', efforts: ['low', 'high'] },
     { id: 'fixture-two', name: 'Two' },
   ] })
+})
+
+test('M5: an enumerated Codex catalog with no visible models cannot offer remote default', async () => {
+  for (const data of [[], [{ model: 'withdrawn', hidden: true }]]) {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} })
+    child.stdin.on('data', chunk => {
+      const { method, id } = JSON.parse(chunk)
+      if (!id) return
+      const result = method === 'model/list' ? { data } : { account: { type: 'chatgpt' } }
+      child.stdout.write(JSON.stringify({ id, result }) + '\n')
+    })
+    const driver = await connect({ open: () => child })
+    try { await assert.rejects(driver.catalog(), { code: 'rejected' }) } finally { driver.close() }
+  }
 })
 
 test('H2: authentication required, failed capability check and unsupported protocol stay distinct', async t => {
