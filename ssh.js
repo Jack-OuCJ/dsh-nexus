@@ -39,6 +39,10 @@ function command(script, ...args) {
 }
 
 const enter = 'unset CDPATH; cd -P "$1" >/dev/null || exit 72; '
+// The login shell may have changed directory. Anchor relative browsing in the
+// remote account's home; never fall back to the shell cwd if HOME is absent.
+const browse = 'case "$1" in /*) ;; *) ' +
+  'case "$HOME" in /*) cd -P "$HOME" >/dev/null || exit 72 ;; *) exit 72 ;; esac ;; esac; ' + enter
 
 function directory(path) {
   if (!validText(path)) throw failure('invalid')
@@ -140,14 +144,14 @@ export class SSH {
   }
 
   async canonical(host, path) {
-    const output = await this.#run(this.#checked(host), command(enter + 'pwd -P', directory(path)))
+    const output = await this.#run(this.#checked(host), command(browse + 'pwd -P', directory(path)))
     const absolute = output.replace(/\n$/, '')
     if (!validText(absolute) || !absolute.startsWith('/')) throw failure('protocol')
     return absolute
   }
 
   async list(host, path) {
-    const script = enter + '[ -r . ] || exit 72; for d in ./* ./.[!.]* ./..?*; do ' +
+    const script = browse + '[ -r . ] || exit 72; for d in ./* ./.[!.]* ./..?*; do ' +
       '[ -d "$d" ] || continue; printf "%s\\0" "${PWD%/}/${d#./}"; done'
     const output = await this.#run(this.#checked(host), command(script, directory(path)))
     const paths = output.split('\0')

@@ -6,6 +6,7 @@ function fail(code, message) {
 }
 
 const assistants = ['codex', 'claude', 'agy']
+const connectionErrors = ['host-key', 'auth', 'identity', 'timeout', 'unreachable']
 
 function text(value) {
   return typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f]/.test(value)
@@ -78,7 +79,7 @@ export class Registry {
         if (!this.enabled.includes(assistant)) fail('invalid', 'Invalid assistant')
         const { host, project } = await this.verify(projectId)
         this.#current(host, project)
-        const catalog = await this.#catalog(host, project.path, assistant)
+        const catalog = await this.#catalog(host, project.path, assistant, input.forModel)
         this.#current(host, project)
         return catalog
       }
@@ -138,9 +139,15 @@ export class Registry {
     this.#current(host)
     if (confirmed && input !== path) fail('path','Directory changed during confirmation')
     const { projects } = this.data
-    if (projects.some(item => item.hostId === hostId && item.path === path)) return {}
-    const project = { id: randomUUID(), hostId, path, name: basename(path) || '/' }
-    return this.#commit([[this.data, 'projects', [...projects, project]]])
+    const existing = projects.find(item => item.hostId === hostId && item.path === path)
+    const lastUsedAt = Date.now()
+    if (existing) {
+      this.#commit([[existing, 'lastUsedAt', lastUsedAt]])
+      return { projectId: existing.id }
+    }
+    const project = { id: randomUUID(), hostId, path, name: basename(path) || '/', lastUsedAt }
+    this.#commit([[this.data, 'projects', [...projects, project]]])
+    return { projectId: project.id }
   }
 
   async #saveHost({ id, name, target, paths: input = {} }) {
@@ -160,7 +167,7 @@ export class Registry {
     // A display-name edit shares the existing binding's probe order. It must
     // not invalidate an in-flight session verification or a later retest.
     const rename = previous && !changed.length
-    const results = await this.#inspect(rename ? previous : host, previous, keys)
+    const { results, request } = await this.#inspect(rename ? previous : host, previous, keys)
     this.#current(previous)
     if (previous?.name !== originalName) fail('stale', 'Host changed; refresh and try again')
     if (!previous && this.data.hosts.some(item => item.target === target)) fail('invalid', 'Host already registered')
@@ -168,11 +175,20 @@ export class Registry {
       fail('duplicate','Host name already registered')
     }
     host.assistants = { ...previous?.assistants, ...results }
-    if (rename) return this.#commit([[previous, 'name', host.name], [previous, 'assistants', host.assistants]])
+    const current = this.#probes.get(previous ?? host).connection === request
+    if (rename) {
+      const changes = [[previous, 'name', host.name], [previous, 'assistants', host.assistants]]
+      if (current) changes.push([previous, 'connection', 'ready'])
+      return this.#commit(changes)
+    }
+    if (!current) fail('stale', 'Host changed; refresh and try again')
+    host.connection = 'ready'
     const { hosts } = this.data
     const updated = previous ? hosts.map(item => item === previous ? host : item) : [...hosts, host]
     const changes = [[this.data, 'hosts', updated]]
     if (changed.length) {
+      // A preference survives a command edit, not its validity in a particular project.
+      host.lastChoice = previous.lastChoice
       const ids = this.#projectsOf(previous)
       this.canRemove(ids)
       for (const session of this.data.sessions) {
@@ -187,37 +203,52 @@ export class Registry {
   async #testHost({ id, assistant }) {
     const host = this.host(id)
     if (assistant !== undefined && !this.enabled.includes(assistant)) fail('invalid', 'Invalid assistant')
-    const results = await this.#inspect(host, host, assistant ? [assistant] : this.enabled)
+    const { results, request } = await this.#inspect(host, host, assistant ? [assistant] : this.enabled)
     this.#current(host)
-    if (!Object.keys(results).length) return {}
-    return this.#commit([[host, 'assistants', { ...host.assistants, ...results }]])
+    const changes = []
+    if (Object.keys(results).length) changes.push([host, 'assistants', { ...host.assistants, ...results }])
+    if (this.#probes.get(host).connection === request) changes.push([host, 'connection', 'ready'])
+    return changes.length ? this.#commit(changes) : {}
   }
 
   async #inspect(host, binding, keys) {
-    // A single-command retest supersedes only its own part of a full refresh.
-    const latest = this.#probes.get(host) ?? {}
-    this.#probes.set(host, latest)
-    const request = Symbol()
+    // All diagnostics check the same SSH binding, but a single-command retest
+    // only supersedes its own assistant in a concurrent full refresh.
+    const latest = this.#probes.get(binding ?? host) ?? {}
+    this.#probes.set(binding ?? host, latest)
+    const request = latest.connection = Symbol()
     for (const key of keys) latest[key] = request
-    const cwd = await this.ssh.canonical(host, '.')
-    this.#current(binding)
-    const results = await Promise.all(keys.map(async key => {
-      const result = {}
-      try {
-        result.version = await this.ssh.version(host, key)
-        this.#current(binding)
-        await this.#catalog(host, cwd, key)
-        result.status = 'ready'
-      } catch (error) {
-        if (['host-key', 'auth', 'identity', 'closed'].includes(error.code)) throw error
-        result.status = ['login', 'missing', 'unsupported'].includes(error.code) ? error.code : 'unknown'
+    try {
+      const cwd = await this.ssh.canonical(host, '.')
+      this.#current(binding)
+      const results = await Promise.all(keys.map(key => this.#assistant(host, binding, cwd, key)))
+      return { request, results: Object.fromEntries(results.filter(([key]) => latest[key] === request)) }
+    } catch (error) {
+      this.#current(binding)
+      if (binding && latest.connection === request) {
+        const connection = connectionErrors.includes(error.code) ? error.code : 'unknown'
+        this.#commit([[binding, 'connection', connection]])
       }
-      return [key, result]
-    }))
-    return Object.fromEntries(results.filter(([key]) => latest[key] === request))
+      throw error
+    }
   }
 
-  async #catalog(host, cwd, assistant) {
+  async #assistant(host, binding, cwd, key) {
+    const result = {}
+    try {
+      result.version = await this.ssh.version(host, key)
+      this.#current(binding)
+      await this.#catalog(host, cwd, key)
+      result.status = 'ready'
+    } catch (error) {
+      if (['host-key', 'auth', 'identity', 'closed', 'unreachable'].includes(error.code)) throw error
+      // The directory check already connected. A slow CLI is not an SSH timeout.
+      result.status = ['login', 'missing', 'unsupported', 'timeout'].includes(error.code) ? error.code : 'unknown'
+    }
+    return [key, result]
+  }
+
+  async #catalog(host, cwd, assistant, forModel) {
     const driver = await this.drivers[assistant]({
       cwd,
       open: args => this.ssh.open(host, cwd, assistant, args),
@@ -225,7 +256,7 @@ export class Registry {
       signal: this.#shutdown.signal,
     })
     try {
-      return await driver.catalog()
+      return await driver.catalog({ forModel })
     } finally {
       driver.close()
     }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempDisposableSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { connect } from '../agy.js'
 
@@ -40,6 +41,22 @@ test('M2: enumerate session-specific options and release the one unprompted prob
     { id: 'agy-one', name: 'One', efforts: ['low', 'high'] }, { id: 'agy-two', name: 'Two' },
   ] })
   assert.equal(read('acp.log'), 'initialize\nsession/new\nsession/close\n')
+})
+
+test('M1/M5: ACP must not advertise a default for a different cwd or malformed model declaration', async () => {
+  for (const [info, code] of [
+    [{ cwd: '/other' }, 'history'], [{ models: {} }, 'protocol'],
+    [{ configOptions: [{ id: 'model', type: 'select', options: null }] }, 'protocol'],
+  ]) {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} })
+    child.stdin.on('data', chunk => {
+      const { method, id } = JSON.parse(chunk)
+      const result = method === 'initialize' ? { protocolVersion: 1 } : { sessionId: 'probe', ...info }
+      child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')
+    })
+    const driver = await connect({ open: () => child, cwd: '/api' })
+    try { await assert.rejects(driver.catalog(), { code }) } finally { driver.close() }
+  }
 })
 
 test('M3/S1: prompt with negotiated choices streams only this session, native tools, diffs and usage', async t => {

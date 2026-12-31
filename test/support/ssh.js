@@ -40,7 +40,7 @@ function serve(client, key, endpoint) {
       const { home, bin } = endpoint
       const child = spawn('/bin/sh', ['-c', command], {
         cwd: home,
-        env: { HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: home },
+        env: { HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: home, ...endpoint.env },
       })
       child.stdin.on('error', () => {})
       trace(channel,'request',endpoint.frames)
@@ -50,6 +50,7 @@ function serve(client, key, endpoint) {
       child.stderr.pipe(channel.stderr, { end: false })
       channel.once('close', () => child.kill('SIGKILL'))
       child.once('close', code => {
+        if (code === 75 && endpoint.env?.FIXTURE_HOST) return client.end()
         if (!channel.destroyed) {
           channel.exit(code ?? 1)
           channel.end()
@@ -122,6 +123,26 @@ export async function endpoints() {
     return { configFile, knownHosts, ...hosts, close }
   } catch (error) {
     await close()
+    throw error
+  }
+}
+
+export async function assistantEndpoints(assistants = ['codex', 'claude', 'agy']) {
+  const remote = await endpoints()
+  try {
+    for (const side of [remote.studio, remote.build]) {
+      const log = join(side.home, '.receipts')
+      await writeFile(log, '')
+      side.env = { FIXTURE_HOST: side.target, FIXTURE_RECEIPTS: log, MODE: 'listing' }
+      side.receipts = async () => (await readFile(log, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line))
+      await symlink('api', join(side.home, 'api-link'))
+      for (const name of side === remote.studio ? assistants : ['codex']) {
+        await symlink(new URL(`./${name}.mjs`, import.meta.url), join(side.bin, name))
+      }
+    }
+    return remote
+  } catch (error) {
+    await remote.close()
     throw error
   }
 }

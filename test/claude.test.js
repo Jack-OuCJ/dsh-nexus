@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempDisposableSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { connect } from '../claude.js'
 
@@ -44,6 +45,32 @@ test('H2/M2: verify Claude version, login and stream support before advertising 
     })
   }
   assert.deepEqual(events, [])
+})
+
+test('M5: Claude list_models errors are not evidence that enumeration is unsupported', async () => {
+  async function catalog(listReply) {
+    const open = ([command]) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {},
+      })
+      if (command !== '-p') queueMicrotask(() => {
+        child.stdout.write(command === '--version' ? '2.1.341 (Claude Code)' : '{"loggedIn":true}')
+        child.emit('close', 0)
+      })
+      else child.stdin.on('data', chunk => {
+        const { request_id, request } = JSON.parse(chunk)
+        const reply = request.subtype === 'list_models' ? listReply :
+          { subtype: 'success', response: request.subtype === 'initialize' ? {} : { model: 'fixture' } }
+        child.stdout.write(JSON.stringify({ type: 'control_response', response: { request_id, ...reply } }) + '\n')
+      })
+      return child
+    }
+    return (await connect({ open })).catalog()
+  }
+  await assert.rejects(catalog({ subtype: 'error', error: 'Upstream timeout' }), { code: 'unknown' })
+  await assert.rejects(catalog({ subtype: 'success', response: {} }), { code: 'protocol' })
+  await assert.rejects(catalog({ subtype: 'success', response: { models: null } }), { code: 'protocol' })
+  assert.deepEqual(await catalog({ subtype: 'error', error: 'Unknown request: list_models' }), { models: [], manual: true })
 })
 
 test('S1/S4: fresh process resumes exactly the prior Claude ID and streams text once, remote tools and usage', async t => {

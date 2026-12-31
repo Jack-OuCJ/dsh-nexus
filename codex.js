@@ -97,6 +97,8 @@ export async function connect({ open, cwd, emit, signal }) {
       cursor = page.nextCursor
       if (cursor != null && typeof cursor !== 'string') throw failure('protocol')
     } while (cursor)
+    // An empty allowlist is not a protocol without model enumeration.
+    if (!models.length) throw failure('rejected')
     return { models }
   }
 
