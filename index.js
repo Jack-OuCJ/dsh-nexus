@@ -13,7 +13,12 @@ export const inject = ['connection','workspaceRegistry','agents','commands','ses
 const owned = id => /^nexus-[0-9a-f-]{36}$/.test(id)
 const messages = {
   invalid:'输入无效，请核对主机、路径和选项。', 'host-key':'主机密钥未受信或已改变，请先用系统 SSH 核实。',
-  auth:'SSH 认证失败，请检查系统 SSH 配置。', timeout:'连接超时', unreachable:'主机不可达',
+  auth:'SSH 认证失败，请检查系统 SSH 配置。', timeout:'连接超时，请检查主机和网络后重试。', unreachable:'主机不可达，请检查 SSH 目标和网络。',
+  environment:'无法识别远端运行环境，请检查非交互登录环境后重试。',
+  powershell:'SSH 已连接到 Windows。请确认远端能运行 powershell.exe，然后重试。',
+  storage:'本地保存失败，请检查存储空间和写入权限后重试。',
+  internal:'无法完成请求，请刷新并核对当前状态。',
+  launch:'无法启动助手，请检查路径和执行权限。',
   missing:'找不到目标或可执行文件。',path:'目录无效或无法访问。',identity:'SSH 目标或用户已改变，请重新登记。',
   login:'请先在远端登录助手。', unsupported:'当前版本不支持此协议。', history:'无法核对原生历史。',
   'new-session':'此会话不支持切换模型或档位。已保留原选择，请另开会话。',
@@ -39,8 +44,9 @@ function api(nexus) {
       if (!input || typeof input.op !== 'string') return respond({error:messages.invalid},400)
       return respond(await nexus.dispatch(input))
     } catch (e) {
-      const code = Object.hasOwn(messages,e.code) ? e.code : e instanceof SyntaxError ? 'invalid' : 'protocol'
-      return respond({code,error:messages[code]},400)
+      const code = Object.hasOwn(messages,e.code) ? e.code : e instanceof SyntaxError ? 'invalid' : 'internal'
+      const error = code === 'timeout' && e.stage === 'assistants' ? '助手响应超时，请检查远端助手后重试。' : messages[code]
+      return respond({code,error,stage:e.stage},400)
     }
   }
 }

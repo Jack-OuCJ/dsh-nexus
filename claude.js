@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { wire } from './wire.js'
+import { assistantTimeout, wire } from './wire.js'
 
 const flags = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
   '--include-partial-messages', '--permission-mode', 'default', '--permission-prompt-tool', 'stdio']
@@ -56,13 +56,14 @@ function probe(open, args, signal) {
   if (signal?.aborted) throw failure('unknown')
   const child = open(args)
   return new Promise((resolve, reject) => {
-    const cancel = () => { child.kill('SIGKILL'); reject(failure('unknown')) }
-    const timer = setTimeout(cancel, 15_000)
+    const cancel = () => { reject(child.startupError ?? failure('unknown')); child.kill('SIGKILL') }
+    const timer = setTimeout(() => { reject(assistantTimeout()); child.kill('SIGKILL') }, 15_000)
     let out = ''
     child.once('close', code => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', cancel)
-      if (code === 0 || (code === 1 && args[0] === 'auth')) resolve(out.trim())
+      if (child.startupError) reject(child.startupError)
+      else if (code === 0 || (code === 1 && args[0] === 'auth')) resolve(out.trim())
       else reject(failure('unknown'))
     })
     child.on('error', cancel)
@@ -94,7 +95,7 @@ export async function connect({ open, cwd, emit, signal }) {
   function control(request) {
     const request_id = randomUUID()
     if (!stream.send({ type: 'control_request', request_id, request })) throw failure('unknown')
-    pending = { ...Promise.withResolvers(), id: request_id, subtype: request.subtype, timer: setTimeout(close, 30_000) }
+    pending = { ...Promise.withResolvers(), id: request_id, subtype: request.subtype, timer: setTimeout(() => close(assistantTimeout()), 30_000) }
     return pending.promise
   }
 
@@ -110,7 +111,7 @@ export async function connect({ open, cwd, emit, signal }) {
     const valid = owner?.initialized && !owner.stopping && (session_id === undefined || session_id === sessionId) &&
       !owner.tools.has(tool_use_id) && approvable(tool_name, input)
     function answer(allow) {
-      if (closed || owner !== current || (valid && owner.requests.get(request_id) !== answer)) return
+      if (closed || owner !== current || (valid && owner.requests.get(request_id)?.answer !== answer)) return
       if (valid) owner.requests.delete(request_id)
       // Reply to the RPC, not the tool ID. Never echo permission_suggestions/updatedPermissions.
       const response = valid && allow === true
@@ -124,7 +125,7 @@ export async function connect({ open, cwd, emit, signal }) {
       return
     }
     owner.tools.add(tool_use_id)
-    owner.requests.set(request_id, answer)
+    owner.requests.set(request_id, { answer, tool_use_id })
     emit({ type: 'approval', text: `${cwd}\n${tool_name} ${JSON.stringify(input)}`, answer })
   }
 
@@ -140,7 +141,7 @@ export async function connect({ open, cwd, emit, signal }) {
     if (type === 'result' && !current) return close(remoteError(frame))
     if (sessionId && session_id !== undefined && session_id !== sessionId) return close(failure('history'))
     if (type === 'control_cancel_request') {
-      const answer = current?.requests.get(frame.request_id)
+      const answer = current?.requests.get(frame.request_id)?.answer
       if (answer && current.requests.delete(frame.request_id)) emit({ type: 'revoked', answer })
       return
     }
@@ -184,6 +185,12 @@ export async function connect({ open, cwd, emit, signal }) {
       for (const block of message.content) {
         if (block.type === 'tool_use') emit({ type: 'tool', text: `${block.name}: ${JSON.stringify(block.input)}` })
         if (block.type === 'tool_result') {
+          current.tools.add(block.tool_use_id)
+          for (const [id, request] of current.requests) {
+            if (request.tool_use_id !== block.tool_use_id) continue
+            current.requests.delete(id)
+            emit({ type: 'revoked', answer: request.answer })
+          }
           const output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content)
           emit({ type: 'tool', text: `${block.tool_use_id}${block.is_error ? ' error' : ''}: ${output}` })
         }
@@ -195,6 +202,10 @@ export async function connect({ open, cwd, emit, signal }) {
       if (current.stopping && frame.is_error === true && (frame.stop_reason === 'interrupted' ||
           frame.errors?.some(reason => /^\[?Request interrupted by user\]?[.!]?$/i.test(reason)))) {
         return current.resolve({ status: 'stopped', ...selection })
+      }
+      if (frame.is_error === true && ['error_during_execution', 'error_max_turns', 'error_max_budget_usd',
+        'error_max_structured_output_retries'].includes(frame.subtype)) {
+        return current.resolve({ status: 'failed', ...selection })
       }
       if (frame.subtype !== 'success' || frame.is_error !== false) return close(remoteError(frame))
       if (!current.textSeen) writeText(frame.result)

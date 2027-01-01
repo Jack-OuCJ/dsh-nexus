@@ -37,6 +37,7 @@ function serve(client, key, endpoint) {
   client.on('ready', () => client.on('session', accept => {
     accept().once('exec', (accept, reject, { command }) => {
       const channel = accept()
+      if (endpoint.replay && endpoint.replay(command, channel) !== false) return
       const { home, bin } = endpoint
       const child = spawn('/bin/sh', ['-c', command], {
         cwd: home,

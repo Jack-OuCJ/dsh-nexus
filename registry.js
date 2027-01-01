@@ -1,15 +1,41 @@
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path/posix'
+import { posix, win32 } from 'node:path'
 
 function fail(code, message) {
   throw Object.assign(new Error(message), { code })
 }
 
+function requestKey(id) {
+  if (typeof id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) fail('invalid', 'Invalid probe ID')
+  return id.toLowerCase()
+}
+
 const assistants = ['codex', 'claude', 'agy']
 const connectionErrors = ['host-key', 'auth', 'identity', 'timeout', 'unreachable']
+const maxProbes = 128
+const reservationMs = 30000
+const drivePath = /^[a-z]:[\\/]/i
+
+function probeCode(code, stage) {
+  if (connectionErrors.includes(code) || ['environment', 'powershell', 'path', 'closed', 'invalid', 'duplicate', 'busy', 'stale', 'storage'].includes(code)) return code
+  // Unparseable SSH command output isn't evidence of a broken assistant protocol.
+  return stage === 'path' ? 'path' : stage === 'environment' || stage === 'ssh' ? 'environment' : 'unknown'
+}
 
 function text(value) {
-  return typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f]/.test(value)
+  return typeof value === 'string' && value.isWellFormed() && value.trim() && !/[\x00-\x1f\x7f]/.test(value)
+}
+
+function absolute(path, environment) {
+  return text(path) && (environment?.platform === 'windows' ? drivePath.test(path) : path.startsWith('/'))
+}
+
+function environment(value) {
+  if (value?.platform === 'windows' ? value.shell !== 'PowerShell'
+    : !['linux', 'darwin', 'posix'].includes(value?.platform) || value.shell !== '/bin/sh') {
+    fail('environment', 'Invalid remote environment')
+  }
+  return value
 }
 
 function executablePaths(input) {
@@ -18,7 +44,7 @@ function executablePaths(input) {
   for (const [key, path] of Object.entries(input)) {
     if (!assistants.includes(key)) fail('invalid', 'Invalid assistant')
     if (path === '') continue
-    if (!text(path) || !path.startsWith('/')) fail('invalid', 'Expected an absolute executable path')
+    if (!text(path) || (!path.startsWith('/') && !drivePath.test(path))) fail('invalid', 'Expected an absolute executable path')
     paths[key] = path
   }
   return paths
@@ -26,6 +52,10 @@ function executablePaths(input) {
 
 export class Registry {
   #probes = new WeakMap()
+  #reservations = new Map()
+  #recent = new Set()
+  #requests = new Map()
+  #saves = new Map()
   #shutdown = new AbortController()
 
   constructor({ ssh, data, save, drivers, canRemove }) {
@@ -42,7 +72,10 @@ export class Registry {
   }
 
   dispose() {
-    this.#shutdown.abort()
+    this.#shutdown.abort(Object.assign(Error('Registry closed'), { code: 'closed' }))
+    this.#reservations.clear()
+    this.#recent.clear()
+    this.#requests.clear()
   }
 
   #current(host, project) {
@@ -52,12 +85,26 @@ export class Registry {
     }
   }
 
+  // Old snapshots have only an identity pin. Upgrade on remote access, never
+  // on local reads, and never replace a newer diagnostic or the live binding.
+  async #directory(host, path, operation, project) {
+    const { signal } = this.#shutdown
+    if (!host.environment && this.ssh.environment) {
+      const detected = environment(await this.ssh.environment(host, signal))
+      this.#current(host, project)
+      if (!host.environment) this.#commit([[host, 'environment', detected]])
+    }
+    const result = await this.ssh[operation](host, path, signal)
+    this.#current(host, project)
+    return result
+  }
+
   async verify(projectId) {
     this.#current()
     const project = this.project(projectId)
     const host = this.host(project.hostId)
     // canonical also checks the SSH configuration against the stored identity.
-    const path = await this.ssh.canonical(host, project.path)
+    const path = await this.#directory(host, project.path, 'canonical', project)
     this.#current(host, project)
     if (path !== project.path) fail('path', 'Remote project path changed')
     return { host, project }
@@ -66,13 +113,34 @@ export class Registry {
   async dispatch(input) {
     this.#current()
     switch (input.op) {
-      case 'saveHost': return this.#saveHost(input)
-      case 'testHost': return this.#testHost(input)
+      case 'prepareProbe': {
+        const id = requestKey(input.requestId)
+        const now = Date.now()
+        for (const [key, expires] of this.#reservations) {
+          if (expires <= now) this.#consumeReservation(key)
+        }
+        if (this.#reservations.has(id) || this.#requests.has(id) || this.#recent.has(id)) fail('duplicate', 'Probe already reserved')
+        if (this.#reservations.size + this.#requests.size >= maxProbes) fail('busy', 'Too many probes')
+        this.#reservations.set(id, now + reservationMs)
+        return {}
+      }
+      case 'saveHost':
+      case 'testHost': return this.#probe(input)
+      case 'probeStatus': {
+        const probe = this.#requests.get(requestKey(input.requestId))
+        return probe && !probe.signal.aborted ? { stage: probe.stage } : {}
+      }
+      case 'cancelProbe': {
+        const id = requestKey(input.requestId)
+        if (this.#consumeReservation(id)) return { cancelled: true }
+        const probe = this.#requests.get(id)
+        if (!probe || probe.signal.aborted || probe.stage === 'storage') return { cancelled: false }
+        probe.controller.abort(Object.assign(Error('Probe cancelled'), { code: 'closed' }))
+        return { cancelled: true }
+      }
       case 'resolve': {
         const host = this.host(input.hostId)
-        const path = await this.ssh.canonical(host,input.path)
-        this.#current(host)
-        return {path}
+        return { path: await this.#directory(host, input.path, 'canonical') }
       }
       case 'catalog': {
         const { assistant, projectId } = input
@@ -85,9 +153,7 @@ export class Registry {
       }
       case 'list': {
         const host = this.host(input.hostId)
-        const paths = await this.ssh.list(host, input.path)
-        this.#current(host)
-        return { paths }
+        return { paths: await this.#directory(host, input.path, 'list') }
       }
       case 'addProject': return this.#addProject(input)
       case 'removeHost': return this.#remove(input,this.#projectsOf(this.host(input.id)), input.id)
@@ -113,7 +179,7 @@ export class Registry {
         if (previous[i]) Object.defineProperty(object, key, previous[i])
         else delete object[key]
       })
-      throw error
+      throw Object.assign(new Error('Cannot save registry', { cause: error }), { code: 'storage', stage: 'storage' })
     }
   }
 
@@ -128,14 +194,16 @@ export class Registry {
     const changes = [[this.data, 'projects', projects.filter(project => !ids.includes(project.id))]]
     if (hostId) changes.push([this.data, 'hosts', hosts.filter(host => host.id !== hostId)])
     for (const session of sessions) {
-      if (ids.includes(session.projectId) && !session.readOnly) changes.push([session, 'readOnly', '已移除远端项目，仅保留历史。'])
+      if (ids.includes(session.projectId)) {
+        changes.push([session, 'readOnly', '已移除远端项目，仅保留历史。'], [session, 'readOnlyCode', 'history'])
+      }
     }
     return this.#commit(changes)
   }
 
   async #addProject({ hostId, path: input, confirmed }) {
     const host = this.host(hostId)
-    const path = await this.ssh.canonical(host, input)
+    const path = await this.#directory(host, input, 'canonical')
     this.#current(host)
     if (confirmed && input !== path) fail('path','Directory changed during confirmation')
     const { projects } = this.data
@@ -145,32 +213,85 @@ export class Registry {
       this.#commit([[existing, 'lastUsedAt', lastUsedAt]])
       return { projectId: existing.id }
     }
-    const project = { id: randomUUID(), hostId, path, name: basename(path) || '/', lastUsedAt }
+    const paths = host.environment?.platform === 'windows' ? win32 : posix
+    const project = { id: randomUUID(), hostId, path, name: paths.basename(path) || paths.parse(path).root, lastUsedAt }
     this.#commit([[this.data, 'projects', [...projects, project]]])
     return { projectId: project.id }
   }
 
-  async #saveHost({ id, name, target, paths: input = {} }) {
+  // Starting and cancelling compete for the same one-shot reservation. No
+  // await between consuming it and registering the active operation.
+  #consumeReservation(id) {
+    const expires = this.#reservations.get(id)
+    if (!this.#reservations.delete(id)) return false
+    // Also fence duplicate prepare deliveries, without retaining UUIDs forever.
+    this.#recent.add(id)
+    if (this.#recent.size > maxProbes) this.#recent.delete(this.#recent.values().next().value)
+    return expires > Date.now()
+  }
+
+  async #probe(input) {
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, this.#shutdown.signal])
+    const probe = { controller, signal, stage: 'ssh', retest: input.op === 'testHost' }
+    let key
+    try {
+      if (input.requestId !== undefined) {
+        const id = requestKey(input.requestId)
+        if (this.#requests.has(id)) fail('duplicate', 'Probe already running')
+        if (!this.#consumeReservation(id)) fail('stale', 'Probe has no active reservation')
+        this.#requests.set(id, probe)
+        key = id
+      }
+      // Release the caller even if an adapter ignores abort. The stage checks
+      // below still fence off every later command and write by that adapter.
+      const cancelled = new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+      const work = probe.retest ? this.#testHost(input, probe) : this.#saveHost(input, probe)
+      return await Promise.race([work, cancelled])
+    } catch (error) {
+      if (signal.aborted) throw Object.assign(Error('Probe cancelled'), { code: 'closed', stage: probe.stage })
+      const failedAt = probe.failedAt ?? probe.stage
+      const code = probeCode(error?.code, failedAt)
+      const stage = connectionErrors.includes(code) ? 'ssh' : ['environment', 'powershell'].includes(code) ? 'environment'
+        : ['path', 'storage'].includes(code) ? code : failedAt
+      throw Object.assign(Error('Host probe failed', { cause: error }), { code, stage })
+    } finally {
+      if (key) this.#requests.delete(key)
+      if (this.#saves.get(input.target) === probe) this.#saves.delete(input.target)
+      controller.abort()
+    }
+  }
+
+  async #saveHost({ id, name, target, paths: input = {} }, probe) {
+    if (id === undefined && (name === undefined || (typeof name === 'string' && !name.trim()))) name = target
     if (!text(name) || !text(target)) fail('invalid', 'Host name and SSH target required')
     const paths = executablePaths(input)
     const previous = id === undefined ? undefined : this.host(id)
     const originalName = previous?.name
+    if (!previous && this.data.hosts.some(item => item.target === target)) fail('invalid', 'Host already registered')
     if (previous && previous.target !== target) fail('identity', 'Save a new host for a different target')
+    const pending = this.#saves.get(target)
+    if (pending && !pending.signal.aborted) fail('duplicate', 'Host save already running')
+    this.#saves.set(target, probe)
     const changed = previous ? assistants.filter(key => paths[key] !== previous.paths[key]) : []
     if (changed.length) this.canRemove(this.#projectsOf(previous))
-    // identify connects. For edits, let canonical check the existing pin
+    // identify connects. For edits, let environment check the existing pin
     // before dialing rather than connecting to a potentially changed alias.
-    const identity = previous ? previous.identity : await this.ssh.identify(target)
+    const identity = previous ? previous.identity : await this.ssh.identify(target, probe.signal)
+    probe.signal.throwIfAborted()
     this.#current(previous)
     const host = { id: id ?? randomUUID(), name: name.trim(), target, identity, paths, assistants: {} }
     const keys = changed.length ? this.enabled.filter(key => changed.includes(key)) : this.enabled
     // A display-name edit shares the existing binding's probe order. It must
     // not invalidate an in-flight session verification or a later retest.
     const rename = previous && !changed.length
-    const { results, request } = await this.#inspect(rename ? previous : host, previous, keys)
+    const { results, request } = await this.#inspect(host, previous, keys, probe)
+    probe.signal.throwIfAborted()
     this.#current(previous)
+    probe.stage = 'storage'
     if (previous?.name !== originalName) fail('stale', 'Host changed; refresh and try again')
-    if (!previous && this.data.hosts.some(item => item.target === target)) fail('invalid', 'Host already registered')
     if (this.data.hosts.some(item => item !== previous && item.name.normalize() === host.name.normalize())) {
       fail('duplicate','Host name already registered')
     }
@@ -178,11 +299,12 @@ export class Registry {
     const current = this.#probes.get(previous ?? host).connection === request
     if (rename) {
       const changes = [[previous, 'name', host.name], [previous, 'assistants', host.assistants]]
-      if (current) changes.push([previous, 'connection', 'ready'])
+      if (current) changes.push(...this.#checked(previous, host))
       return this.#commit(changes)
     }
     if (!current) fail('stale', 'Host changed; refresh and try again')
     host.connection = 'ready'
+    host.checkedAt = Date.now()
     const { hosts } = this.data
     const updated = previous ? hosts.map(item => item === previous ? host : item) : [...hosts, host]
     const changes = [[this.data, 'hosts', updated]]
@@ -192,26 +314,38 @@ export class Registry {
       const ids = this.#projectsOf(previous)
       this.canRemove(ids)
       for (const session of this.data.sessions) {
-        if (!session.readOnly && ids.includes(session.projectId) && changed.includes(session.assistant) && session.turns?.length) {
-          changes.push([session, 'readOnly', '助手可执行路径已变更，请新建会话。'])
+        if (ids.includes(session.projectId) && changed.includes(session.assistant) && session.turns?.length) {
+          changes.push([session, 'readOnly', '助手可执行路径已变更，请新建会话。'], [session, 'readOnlyCode', 'history'])
         }
       }
     }
     return this.#commit(changes)
   }
 
-  async #testHost({ id, assistant }) {
+  #checked(host, candidate) {
+    const changes = [[host, 'connection', 'ready'], [host, 'checkedAt', Date.now()]]
+    if (candidate.environment) changes.push([host, 'environment', candidate.environment])
+    return changes
+  }
+
+  async #testHost({ id, assistant, connectionOnly = false }, probe) {
     const host = this.host(id)
+    if (typeof connectionOnly !== 'boolean' || (connectionOnly && assistant !== undefined)) fail('invalid', 'Invalid probe')
     if (assistant !== undefined && !this.enabled.includes(assistant)) fail('invalid', 'Invalid assistant')
-    const { results, request } = await this.#inspect(host, host, assistant ? [assistant] : this.enabled)
+    const candidate = { ...host }
+    const keys = connectionOnly ? [] : assistant ? [assistant] : this.enabled
+    const { results, request } = await this.#inspect(candidate, host, keys, probe)
+    probe.signal.throwIfAborted()
     this.#current(host)
+    probe.stage = 'storage'
     const changes = []
     if (Object.keys(results).length) changes.push([host, 'assistants', { ...host.assistants, ...results }])
-    if (this.#probes.get(host).connection === request) changes.push([host, 'connection', 'ready'])
+    if (this.#probes.get(host).connection === request) changes.push(...this.#checked(host, candidate))
     return changes.length ? this.#commit(changes) : {}
   }
 
-  async #inspect(host, binding, keys) {
+  async #inspect(host, binding, keys, probe) {
+    const { signal } = probe
     // All diagnostics check the same SSH binding, but a single-command retest
     // only supersedes its own assistant in a concurrent full refresh.
     const latest = this.#probes.get(binding ?? host) ?? {}
@@ -219,43 +353,66 @@ export class Registry {
     const request = latest.connection = Symbol()
     for (const key of keys) latest[key] = request
     try {
-      const cwd = await this.ssh.canonical(host, '.')
+      if (this.ssh.environment) {
+        probe.stage = 'environment'
+        host.environment = environment(await this.ssh.environment(host, signal))
+        signal.throwIfAborted()
+        this.#current(binding)
+      }
+      probe.stage = 'path'
+      if (!probe.retest && Object.values(host.paths).some(path => !absolute(path, host.environment))) {
+        fail('invalid', 'Executable path does not match remote platform')
+      }
+      const cwd = await this.ssh.canonical(host, '.', signal)
+      signal.throwIfAborted()
       this.#current(binding)
-      const results = await Promise.all(keys.map(key => this.#assistant(host, binding, cwd, key)))
+      if (!absolute(cwd, host.environment)) fail('path', 'Invalid remote home')
+      if (keys.length) probe.stage = 'assistants'
+      const results = await Promise.all(keys.map(key => this.#assistant(host, binding, cwd, key, signal)))
       return { request, results: Object.fromEntries(results.filter(([key]) => latest[key] === request)) }
     } catch (error) {
+      signal.throwIfAborted()
       this.#current(binding)
-      if (binding && latest.connection === request) {
-        const connection = connectionErrors.includes(error.code) ? error.code : 'unknown'
-        this.#commit([[binding, 'connection', connection]])
+      if (binding && latest.connection === request && (!this.ssh.environment || probe.retest)) {
+        const connection = probeCode(error?.code, probe.stage)
+        const changes = [[binding, 'connection', connection]]
+        if (this.ssh.environment) changes.push([binding, 'checkedAt', Date.now()])
+        probe.failedAt = probe.stage
+        probe.stage = 'storage'
+        this.#commit(changes)
       }
       throw error
     }
   }
 
-  async #assistant(host, binding, cwd, key) {
+  async #assistant(host, binding, cwd, key, signal) {
     const result = {}
     try {
-      result.version = await this.ssh.version(host, key)
+      result.version = await this.ssh.version(host, key, signal)
+      signal.throwIfAborted()
       this.#current(binding)
-      await this.#catalog(host, cwd, key)
+      await this.#catalog(host, cwd, key, undefined, signal)
       result.status = 'ready'
     } catch (error) {
-      if (['host-key', 'auth', 'identity', 'closed', 'unreachable'].includes(error.code)) throw error
-      // The directory check already connected. A slow CLI is not an SSH timeout.
-      result.status = ['login', 'missing', 'unsupported', 'timeout'].includes(error.code) ? error.code : 'unknown'
+      signal.throwIfAborted()
+      if (['host-key', 'auth', 'identity', 'closed', 'unreachable', 'environment', 'powershell', 'path'].includes(error.code)) throw error
+      // Each CLI invocation opens its own SSH connection, even after a successful directory check.
+      if (error.code === 'timeout' && error.stage === 'ssh') throw error
+      result.status = ['login', 'missing', 'unsupported', 'timeout', 'launch'].includes(error.code) ? error.code : 'unknown'
+      if (result.version && error.code === 'protocol') result.status = 'protocol'
     }
     return [key, result]
   }
 
-  async #catalog(host, cwd, assistant, forModel) {
+  async #catalog(host, cwd, assistant, forModel, signal = this.#shutdown.signal) {
     const driver = await this.drivers[assistant]({
       cwd,
-      open: args => this.ssh.open(host, cwd, assistant, args),
+      open: args => { signal.throwIfAborted(); return this.ssh.open(host, cwd, assistant, args) },
       emit: event => { if (event.type === 'approval') event.answer(false) },
-      signal: this.#shutdown.signal,
+      signal,
     })
     try {
+      signal.throwIfAborted()
       return await driver.catalog({ forModel })
     } finally {
       driver.close()

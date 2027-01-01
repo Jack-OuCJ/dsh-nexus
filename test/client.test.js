@@ -28,9 +28,34 @@ function load(t, respond = () => ({ hosts: [], projects: [], sessions: [], alias
       return read()
     },
   }
+  // These adapters expose the public olumi callbacks, not the host's portal DOM.
+  const h = react.createElement
+  const select = ({label,value,options,onChange,disabled}) => h('select',{'aria-label':label,disabled,value,
+    onChange:e=>onChange(e.target.value)},options.map(o=>h('option',{value:o.value},o.label)))
+  const message = ({title,description,action}) => h('div',null,title,description,action && h('button',action,action.label))
+  const group = ({title,children}) => h('section',null,title,children)
+  const row = ({label,description,children}) => h('span',null,label,description,children)
+  const UI = {
+    Button:'button',Input:'input', Select:select, Combobox:props => h('combobox',{...props,'aria-label':props.label}), ListRow:row, SettingsRow:row,
+    SettingsLayout:group, SettingsGroup:group, Feedback:message, EmptyState:message,
+    StatusIndicator:({label})=>h('span',null,label),
+    Dialog:({open,title,onClose,children,actions})=>open && h('dialog',{onCancel:onClose},title,children,actions),
+    ComposerLayout:({context,children,tools,model,send})=>h('div',null,context,children,tools,model,send),
+    ContextPicker:({options,value,onChange,disabled})=>{
+      const [open,set]=react.useState(false)
+      return h('div',null,h('button',{disabled,onClick:()=>set(true)}, options.find(o=>o.value===value)?.label),
+        open && options.map(o=>h('button',{'aria-label':o.label,onClick:()=>{set(false);onChange(o.value)}},o.label,o.description)))
+    },
+    Popover:({trigger,onOpen,onClose,open,items,onSelect,children})=>h('div',null,
+      h('button',{...trigger,onClick:open?onClose:onOpen}),open && h('menu',{onClose},children,
+        items?.map(o=>h('button',{onClick:()=>onSelect(o.id),disabled:o.disabled},o.label)))),
+  }
   const loader = { load({ id, factory }) {
     assert.equal(id, 'dsh-nexus')
-    plugin = factory(name => { assert.equal(name, 'react'); return react })
+    plugin = factory(name => {
+      if (name === '@deepseek-ai/dsh-client-olumi-ui/client') return UI
+      assert.equal(name, 'react'); return react
+    })
   } }
   const entry = new URL('../client.js', import.meta.url)
   const source = readFileSync(entry, 'utf8')
@@ -114,10 +139,11 @@ test('A9: keep local New Session, elect only Nexus sessions and the nexus comman
   assert.equal(mount(composer,{sessionId:'nexus-123',part:'workspace'})().text,'')
   assert.equal(slots[command].key, 'nexus')
   assert.equal(slots['sidebar.session.action'], undefined)
-  assert.equal(slots[settings].label(), 'Remote connections')
+  assert.equal(slots[settings].label(), 'Remote connections · SSH')
+  assert.equal(slots['settings.section.icon'].id,'nexus')
   const view = mount(env,{renderFactorySlot: name => name},'zh')()
   assert.match(view.text,/workspace.picker/)
-  assert.ok(view.get('本地环境'))
+  assert.ok(view.get('本地'))
 })
 
 test('Old host keeps the native picker and warns instead of offering unprotected remote input',async t=>{
@@ -134,6 +160,30 @@ const host = { id: 'h1', name: 'Studio', target: 'studio', assistants: { codex: 
 const project = { id: 'p1', name: 'api', path: '/srv/api', hostId: host.id }
 const registry = { hosts: [host], projects: [project], sessions: [], aliases: ['studio'] }
 const change = (field, value) => field.onChange({ target: { value } })
+
+test('Windows: use the remote drive root and recheck a changed path before registration', async t => {
+  const state = { ...registry, hosts: [{ ...host, environment: { platform: 'windows' } }] }
+  const {mount,calls} = load(t, req => {
+    if (req.op === 'state') return state
+    if (req.op === 'resolve') return {path:req.path === '~' ? 'D:\\开发 项目' : req.path}
+    if (req.op === 'list') return {paths:req.path === 'D:\\' ? ["D:\\it's 中文"] : []}
+    if (req.op === 'addProject') return {error:'changed',code:'path'}
+  })
+  const render = mount(env,{renderFactorySlot:()=>null})
+  render(); await settle(); render().get('Local environment').onClick(); await settle()
+  render().get('Studio').onClick(); render(); await settle()
+  assert.equal(render().get('Up').disabled, false)
+  render().get('Up').onClick(); await settle()
+  assert.equal(render().get('Remote directory').value, 'D:\\')
+  assert.ok(render().get('Up').disabled)
+  render().get("it's 中文").onClick(); await settle()
+  render().get('Root').onClick(); await settle()
+  assert.equal(render().get('Remote directory').value, 'D:\\')
+  change(render().get('Remote directory'), 'E:\\api')
+  await render().get('Select directory').onClick()
+  assert.match(render().text,/Invalid or inaccessible/)
+  assert.equal(calls.some(r=>r.op==='create'),false)
+})
 
 test('A3: verify canonical target before pinning an alias and enter it directly',async t=>{
   const {mount,calls,opened}=load(t,req=>req.op==='state'?registry:req.op==='resolve'?{path:'/actual/api'}:
@@ -203,12 +253,22 @@ test('R6: recent paths stay on their host, revalidate and ignore a late browse a
 })
 
 test('A1: test and save an SSH alias, show probe status and retest a custom executable', async t => {
-  const { calls, mount } = load(t, req => req.op === 'state' ? registry : {})
+  let state = {...registry, hosts:[]}
+  const { calls, mount } = load(t, req => {
+    if (req.op === 'state') return state
+    if (req.op === 'saveHost') state = registry
+    return {}
+  })
   const render = mount(settings, {})
   render()
   await settle()
   render().get('Add host').onClick()
-  change(render().get('SSH target'), 'studio')
+  const target = render().get('SSH target')
+  assert.ok(target.allowCustom)
+  assert.equal(target.options[0].value, 'studio')
+  assert.ok(render().get('Test and save').disabled)
+  assert.ok(render().nodes.some(n => n.type === 'button' && n.text === 'Add host'))
+  target.onChange('studio')
   change(render().get('Display name'), 'Studio')
   render().get('Test and save').onClick()
   await settle()
@@ -219,9 +279,14 @@ test('A1: test and save an SSH alias, show probe status and retest a custom exec
   assert.equal(save.headers.get('Content-Type'), 'application/json')
   assert.equal(save.target, 'studio')
   assert.equal(save.name, 'Studio')
-  assert.match(render().text, /Codex CLI.*Ready.*1\.2/)
+  assert.match(render().text, /Codex CLI.*1\.2.*Ready/)
+  render().get('Manage Studio').onClick()
   render().get('Edit host').onClick()
-  assert.ok(render().get('SSH target').disabled)
+  assert.ok(render().get('SSH target').readOnly)
+  assert.ok(render().get('Display name')['data-modal-autofocus'])
+  assert.doesNotMatch(render().text, /history will become read-only/)
+  render().get('Set assistant paths').onClick()
+  assert.match(render().text, /history will become read-only/)
   change(render().get('Codex CLI'), '/opt/bin/codex')
   render().get('Test and save').onClick()
   await settle()
@@ -231,11 +296,186 @@ test('A1: test and save an SSH alias, show probe status and retest a custom exec
   assert.equal(calls.find(c => c.op === 'testHost').assistant, 'codex')
 })
 
+test('A5: failed Windows checks preserve input, passed stages and a single retry until storage succeeds', async t => {
+  const failures = [{stage:'environment', code:'powershell'}, {stage:'storage', code:'storage'}]
+  const {calls, mount} = load(t, req => {
+    if (req.op === 'state') return registry
+    if (req.op === 'saveHost' && failures.length) return {error:'private log', ...failures.shift()}
+    return {}
+  })
+  const render = mount(settings, {}, 'zh')
+  render(); await settle()
+  render().get('添加主机').onClick()
+  render().get('SSH 目标').onChange('win')
+  change(render().get('显示名称'), '工作站')
+  render().get('测试并保存').onClick(); await settle()
+  assert.match(render().text, /SSH 认证通过.*PowerShell 启动失败.*powershell\.exe/)
+  assert.doesNotMatch(render().text, /private log|助手协议异常/)
+  assert.equal(render().get('SSH 目标').value, 'win')
+  assert.equal(render().get('显示名称').value, '工作站')
+  assert.equal(render().nodes.filter(n => n.type === 'button' && n.text.includes('保存')).length, 1)
+  render().get('重新测试并保存').onClick(); await settle()
+  assert.match(render().text, /保存失败/)
+  assert.equal(render().get('显示名称').value, '工作站')
+  render().get('重新测试并保存').onClick(); await settle()
+  assert.ok(!render().nodes.some(n => n.type === 'dialog'))
+  assert.deepEqual(calls.filter(c => c.op === 'saveHost').map(c => c.name), ['工作站','工作站','工作站'])
+})
+
+test('A5: only active checks poll; cancelling rejects double submits and late results', async t => {
+  const late = Promise.withResolvers()
+  const {calls, mount, poll} = load(t, req => {
+    if (req.op === 'state') return registry
+    if (req.op === 'saveHost') return late.promise
+    if (req.op === 'probeStatus') return {stage:'path'}
+    return {cancelled:true}
+  })
+  const render = mount(settings, {})
+  render(); await settle(); await poll()
+  assert.deepEqual(calls.map(c => c.op), ['state'])
+  render().get('Add host').onClick(); render().get('SSH target').onChange('user@win')
+  const submit = render().get('Test and save')
+  submit.onClick(); submit.onClick(); await settle(); await poll(); await settle()
+  assert.equal(calls.filter(c => c.op === 'saveHost').length, 1)
+  assert.equal(calls[1].op, 'prepareProbe')
+  assert.equal(calls[2].name, 'user@win')
+  assert.match(render().text, /Checking home directory/)
+  assert.ok(render().get('Test and save').disabled)
+  await render().get('Cancel').onClick(); render()
+  const cancel = calls.find(c => c.op === 'cancelProbe')
+  assert.match(cancel.requestId, /^[a-f0-9-]{36}$/)
+  assert.equal(cancel.requestId, calls[1].requestId)
+  assert.equal(cancel.requestId, calls[2].requestId)
+  assert.equal(calls.find(c => c.op === 'probeStatus').requestId, cancel.requestId)
+  render().get('Add host').onClick(); render().get('SSH target').onChange('other')
+  const count = calls.length
+  late.resolve({}); await settle(); await poll()
+  assert.equal(calls.length, count)
+  assert.equal(render().get('SSH target').value, 'other')
+})
+
+test('STD-1: a lost or too-late cancellation keeps the form until the original save settles', async t=>{
+  for (const late of [true,false]) {
+    const pending=Promise.withResolvers()
+    const {mount,calls}=load(t,req=>{
+      if(req.op==='state') return registry
+      if(req.op==='saveHost') return pending.promise
+      if(req.op==='cancelProbe') { if(late) return {cancelled:false}; throw Error('network') }
+      return {}
+    })
+    const render=mount(settings,{})
+    render(); await settle();render().get('Add host').onClick();render().get('SSH target').onChange('new')
+    const done=render().get('Test and save').onClick();await settle();await render().get('Cancel').onClick()
+    assert.match(render().text,/Waiting for the save result/)
+    assert.equal(render().get('Test and save').disabled,true)
+    pending.resolve({});await done
+    assert.ok(!render().nodes.some(n=>n.type==='dialog'))
+    assert.equal(calls.filter(c=>c.op==='saveHost').length,1)
+  }
+})
+
+test('A6: host cards expand one at a time and scope checks to the host or one assistant', async t => {
+  const second = {...host, id:'h2', name:'Win', target:'win', checkedAt:1000000000, connection:'ready',
+    environment:{platform:'windows', shell:'PowerShell', version:'5.1'},
+    assistants:{claude:{status:'missing'}, agy:{status:'protocol', version:'3.2'}}}
+  const {calls, mount} = load(t, req => req.op === 'state' ? {...registry, hosts:[host, second]} : {})
+  const render = mount(settings, {})
+  render(); await settle()
+  assert.match(render().text, /Windows.*PowerShell 5\.1/)
+  assert.equal(render().get('Studio')['aria-expanded'], true)
+  render().get('Win').onClick()
+  assert.equal(render().get('Studio')['aria-expanded'], false)
+  assert.doesNotMatch(render().text, /Codex CLI/)
+  assert.match(render().text, /Last SSH check passed.*Claude Code.*Not installed.*3\.2.*Assistant protocol error.*Last checked/)
+  render().get('Test connection').onClick(); await settle()
+  render().get('Retest Claude Code').onClick(); await settle()
+  assert.deepEqual(calls.filter(c => c.op === 'testHost').map(c => [c.id,c.connectionOnly,c.assistant]),
+    [['h2',true,undefined],['h2',undefined,'claude']])
+  render().get('Win').onClick()
+  assert.doesNotMatch(render().text, /Claude Code/)
+})
+
+test('A7: settings directory cancel stays in settings; confirmation preserves the main session origin', async t => {
+  let closed = 0
+  const {mount, opened} = load(t, req => {
+    if (req.op === 'state') return registry
+    if (req.op === 'resolve') return {path:project.path}
+    if (req.op === 'list') return {paths:[]}
+    if (req.op === 'addProject') return {projectId:project.id}
+    if (req.op === 'create') return {id:'nexus-new'}
+    if (req.op === 'session') return {session:{id:req.id,projectId:project.id},turns:[]}
+    if (req.op === 'catalog') return {models:[{id:'m1'}]}
+  })
+  const render = mount(settings, {close:() => closed++, useSessions:fn => fn({byId:{local:{id:'local',retainedBy:{mainView:1}}}})})
+  render(); await settle()
+  render().get('Open directory').onClick(); render(); await settle()
+  render().get('Cancel').onClick(); render()
+  assert.equal(closed, 0)
+  render().get('Open directory').onClick(); render(); await settle()
+  render().get('Select directory').onClick(); await settle()
+  assert.equal(closed, 1)
+  const remote = mount(composer, {sessionId:opened[0],part:'bar'})
+  remote(); await settle(); remote(); await settle()
+  remote().get('Studio').onClick(); await settle(); remote().get('Local environment').onClick()
+  assert.deepEqual(opened,['nexus-new','local'])
+})
+
+test('A5: a failed runtime check does not imply failed SSH or show a stale ready assistant', async t => {
+  const state = {...registry, hosts:[{...host, connection:'powershell'}]}
+  const {mount} = load(t, () => state)
+  const render = mount(settings, {}, 'zh')
+  render(); await settle()
+  assert.match(render().text, /SSH 认证通过.*PowerShell 启动失败/)
+  assert.equal(render().text.split('SSH 认证通过').length, 2)
+  assert.doesNotMatch(render().text, /SSH 连接失败|Codex CLI/)
+  render().get('Studio').onClick()
+  assert.match(render().text, /运行环境检测失败/)
+})
+
+test('A12: host menu previews only its own projects and preserves the trigger through cancel', async t => {
+  const state = {...registry, projects:[project,{...project,id:'other',hostId:'h2'}],
+    sessions:[{id:'s',title:'History',projectId:project.id},{id:'x',title:'Unrelated',projectId:'other'}]}
+  const {mount,calls} = load(t, req => req.op === 'state' ? state : {})
+  const render = mount(settings, {})
+  render(); await settle()
+  render().get('Manage Studio').onClick(); render().get('Remove host').onClick()
+  assert.match(render().text, /1 project.*1 session.*History/)
+  assert.doesNotMatch(render().text, /Unrelated/)
+  assert.ok(render().get('Manage Studio'))
+  render().get('Cancel').onClick()
+  assert.equal(calls.some(c => c.op === 'removeHost'), false)
+  render().get('Manage Studio').onClick(); render().get('Remove host').onClick()
+  render().get('Remove association').onClick(); await settle()
+  const unlink = calls.find(c => c.op === 'removeHost')
+  assert.deepEqual([unlink.id,unlink.projects,unlink.sessions], [host.id,[project.id],['s']])
+})
+
+test('A5: editing a host successfully clears its earlier retest error', async t => {
+  let current = host
+  const {mount} = load(t, req => {
+    if (req.op === 'state') return {...registry, hosts:[current]}
+    if (req.op === 'testHost') {
+      current = {...host, connection:'auth'}
+      return {error:'Failed', code:'auth', stage:'ssh'}
+    }
+    if (req.op === 'saveHost') current = {...host, connection:'ready'}
+    return {}
+  })
+  const render = mount(settings, {})
+  render(); await settle()
+  render().get('Test connection').onClick(); await settle()
+  assert.match(render().text, /Authentication failed/)
+  render().get('Manage Studio').onClick(); render().get('Edit host').onClick()
+  render().get('Test and save').onClick(); await settle()
+  assert.doesNotMatch(render().text, /Authentication failed/)
+})
+
 test('R3: an SSH failure overrides stale probe results, while missing assistants do not imply a failed connection', async t => {
   const state = { ...registry, hosts: [host,
     { ...host, id: 'h2', name: 'Empty', target: 'empty', connection: 'ready', assistants: { codex: { status: 'missing' } } }] }
   const { calls, mount } = load(t, req => {
     if (req.op === 'state') return state
+    if (req.op === 'prepareProbe') return {}
     if (req.op === 'testHost') {
       state.hosts[0] = { ...host, connection: 'unreachable' }
       return { error: 'Failed', code: 'unreachable' }
@@ -249,7 +489,24 @@ test('R3: an SSH failure overrides stale probe results, while missing assistants
   const workspace = mount(env, { renderFactorySlot: () => null })
   workspace(); await settle(); workspace().get('Local environment').onClick(); await settle()
   assert.match(workspace().text, /Studio.*Last SSH check failed.*Host unreachable.*Empty.*Last SSH check passed.*Check assistants/)
-  assert.deepEqual(calls.filter(c => c.op !== 'state').map(c => c.op), ['testHost'])
+  assert.deepEqual(calls.filter(c => c.op !== 'state').map(c => c.op), ['prepareProbe','testHost'])
+})
+
+test('A12/A14: keep active projects linked and verify idle histories before opening',async t=>{
+  const history = {id:'nexus-old',title:'Older',projectId:project.id,hasHistory:true,assistant:'codex',busy:true}
+  const {mount,calls,opened}=load(t,req=>req.op==='state'?{...registry,sessions:[history]}:{error:'unverified',code:'history'})
+  const manage=mount(settings,{})
+  manage();await settle();manage().get('Manage Studio').onClick()
+  assert.equal(manage().get('Remove host').disabled,true)
+  const render=mount(sidebar,{})
+  render();await settle();render().get('Remote projects').onClick();await settle()
+  render().get('Studio · api').onClick()
+  assert.ok(render().get('Remove project').disabled)
+  history.busy=false
+  await render().get('Older · Codex CLI').onClick()
+  assert.deepEqual(calls.filter(c=>c.op==='resume').map(c=>c.id),[history.id])
+  assert.deepEqual(opened,[history.id])
+  assert.equal(calls.some(c=>c.op==='send'),false)
 })
 
 test('A2: same-name projects keep their host, ignore late directories, confirm removal scope', async t => {
@@ -345,12 +602,47 @@ function conversation(t, handle, current = session, turns = [], state = registry
   })
 }
 
+test('A4: dismissing an anchored model preview discards edits without selecting or sending', async t => {
+  const { mount, calls } = conversation(t, req => req.assistant === 'codex' ? codexModels : unavailable)
+  const render = mount(composer, { sessionId: session.id })
+  render(); await settle(); render(); await settle()
+  const trigger = 'Codex CLI · m1 · high'
+  render().get(trigger).onClick()
+  assert.ok(render().nodes.some(n => n.type === 'menu'))
+  render().get('Codex CLI · m2').onClick()
+  assert.equal(render().get('Codex CLI · m2')['aria-pressed'], true)
+  const abandoned = render().get('Apply')
+  render().nodes.find(n => n.type === 'menu').onClose()
+  assert.ok(!render().nodes.some(n => n.type === 'menu'))
+  render().get(trigger).onClick()
+  assert.equal(render().get('Codex CLI · m1')['aria-pressed'], true)
+  await abandoned.onClick()
+  assert.ok(!calls.some(c => ['select', 'send'].includes(c.op)))
+})
+
+test('A13: Tab does not activate a picker action and manual editing keeps IME and cursor keys', async t => {
+  const { mount, calls } = conversation(t, req => req.assistant === 'codex' ? { models: [], manual: true } : unavailable)
+  const render = mount(composer, { sessionId: session.id })
+  render(); await settle(); render(); await settle()
+  render().get('Codex CLI · m1 · high').onClick()
+  const input = render().get('Enter model ID')
+  const controls = render().get('Assistant and model')
+  const stopped = []
+  for (const key of ['Tab', 'Home', 'End', 'Enter', 'ArrowDown', 'Escape']) {
+    controls.onKeyDown?.({ key, target: { tagName: key === 'Tab' ? 'BUTTON' : 'INPUT' },
+      nativeEvent: { isComposing: key === 'Enter' }, stopPropagation: () => stopped.push(key) })
+  }
+  assert.deepEqual(stopped, ['Tab', 'Home', 'End', 'Enter', 'ArrowDown'])
+  assert.equal(input.value, 'm1')
+  assert.ok(!calls.some(c => ['select', 'send'].includes(c.op)))
+})
+
 test('A4: ignore late catalogs, discard incompatible effort and keep the original model on rejection', async t => {
   const late = Promise.withResolvers(), recheck = Promise.withResolvers()
   let requests = 0
   const { mount, calls } = conversation(t, req => {
     if (req.op === 'catalog' && req.assistant === 'claude') return { models: [{ id: 'c1' }] }
-    if (req.op === 'catalog' && req.assistant === 'agy') return { error: 'Timeout', code: 'timeout' }
+    if (req.op === 'catalog' && req.assistant === 'agy') return { error: 'private', code: 'timeout', stage: 'ssh' }
     if (req.op === 'catalog') {
       if (++requests === 1) return late.promise
       if (requests === 2) return { models: [{ id: 'm1', name: 'First', efforts: ['high'] }, { id: 'm2', name: 'Second' }] }
@@ -367,8 +659,16 @@ test('A4: ignore late catalogs, discard incompatible effort and keep the origina
   await settle()
   assert.ok(render().get('Send').disabled)
   render().get('Codex CLI · m1 · high').onClick()
-  const dialog = render().nodes.find(node => node.type === 'dialog')
-  assert.match(dialog.text, /Studio · \/srv\/api.*Claude Code.*c1.*Google Antigravity CLI.*Connection timed out/)
+  const menu = render().nodes.find(node => node.type === 'menu')
+  assert.match(menu.text, /Studio · \/srv\/api.*Loading/)
+  assert.doesNotMatch(menu.text, /c1|SSH connection timed out/)
+  render().get('Claude Code').onClick()
+  assert.match(render().text, /c1/)
+  render().get('Google Antigravity CLI').onClick()
+  assert.match(render().text, /SSH connection timed out.*Check the host and network/)
+  assert.doesNotMatch(render().text, /private|Assistant check timed out/)
+  assert.ok(render().get('Apply').disabled)
+  render().get('Codex CLI').onClick()
   render().get('Refresh').onClick()
   render()
   await settle()
@@ -376,7 +676,7 @@ test('A4: ignore late catalogs, discard incompatible effort and keep the origina
   late.resolve({ models: [{ id: 'stale', name: 'Stale' }] })
   await settle()
   assert.doesNotMatch(render().text, /Stale/)
-  assert.equal(render().get('Reasoning effort').value, 'high')
+  assert.equal(render().get('High')['aria-pressed'], true)
   render().get('Codex CLI · m2').onClick()
   assert.ok(!render().nodes.some(n => n['aria-label'] === 'Reasoning effort'))
   render().get('Apply').onClick()
@@ -389,7 +689,7 @@ test('A4: ignore late catalogs, discard incompatible effort and keep the origina
   recheck.resolve({ models: [{ id: 'm1', efforts: ['high'] }] }); await settle()
   assert.doesNotMatch(render().text, /Second/)
   assert.ok(render().get('Apply').disabled)
-  render().get('Cancel').onClick()
+  render().nodes.find(n => n.type === 'menu').onClose()
   render().get('Codex CLI · m1 · high')
   assert.equal(render().get('Send').disabled, false)
   assert.equal(render().get('Message').value, 'keep this draft')
@@ -416,17 +716,22 @@ test('STD01/SPEC02: resuming a retained view revokes every previous catalog and 
   assert.equal(old.get('Send').disabled, false)
   old.get('Codex CLI · m1 · high').onClick()
   const oldApply = render().get('Apply')
+  render().get('Claude Code').onClick()
   assert.match(render().text, /old-cli/)
   render.pause()
   resumed = true
   render(); await settle()
   assert.doesNotMatch(render().text, /old-cli|m2|Reasoning effort/)
   oldAgy.resolve({ models: [{ id: 'late-cli' }] }); await settle()
+  render().get('Claude Code').onClick()
   assert.match(render().text, /new-cli/)
   assert.doesNotMatch(render().text, /old-cli|late-cli|m2|Reasoning effort/)
+  render().get('Google Antigravity CLI').onClick()
+  assert.doesNotMatch(render().text, /late-cli/)
+  render().get('Codex CLI').onClick()
   assert.ok(render().get('Apply').disabled)
   await oldApply.onClick()
-  render().get('Cancel').onClick()
+  render().nodes.find(n => n.type === 'menu').onClose()
   assert.ok(render().get('Send').disabled)
   second.resolve(codexModels); await settle()
   assert.equal(render().get('Send').disabled, false)
@@ -435,6 +740,33 @@ test('STD01/SPEC02: resuming a retained view revokes every previous catalog and 
   assert.equal(render().get('Message').value, 'retained')
   assert.equal(calls.filter(c => c.op === 'catalog').length, 6)
   assert.ok(!calls.some(c => c.op === 'select' || c.op === 'send'))
+})
+
+test('STD-6: a retained first draft waits for the original assistant and model after reconnect', async t => {
+  for (const valid of [true, false]) {
+    const delayed = Promise.withResolvers()
+    let resumed = false
+    const { mount, calls } = conversation(t, req => {
+      if (req.op !== 'catalog') return req.op === 'select' ? { id: session.id } : { turnId: 'sent' }
+      if (req.assistant === 'codex') return resumed ? delayed.promise : codexModels
+      return resumed && req.assistant === 'claude' ? { models: [{ id: 'c1' }] } : unavailable
+    }, { id: session.id, projectId: project.id, hasHistory: false })
+    const render = mount(composer, { sessionId: session.id })
+    render(); await settle(); change(render().get('Message'), 'for codex'); await settle()
+    render().get('Codex CLI · m1')
+    assert.equal(render().get('Send').disabled, false)
+    render.pause()
+    resumed = true
+    render(); await settle(); render(); await settle()
+    assert.equal(render().get('Message').value, 'for codex')
+    assert.equal(render().get('Send').disabled, true)
+    render().get('Message').onKeyDown(enter)
+    delayed.resolve(valid ? codexModels : { models: [{ id: 'replacement' }] }); await settle()
+    assert.equal(render().get('Send').disabled, !valid)
+    await render().get('Send').onClick()
+    assert.deepEqual(calls.filter(c => ['send', 'select'].includes(c.op)).map(c => [c.assistant, c.model]),
+      valid ? [['codex', 'm1'], ['codex', 'm1']] : [])
+  }
 })
 
 test('A4: A–B–A checks each directory again, using host then legacy project preference without automatic writes', async t => {
@@ -470,7 +802,7 @@ test('A4: A–B–A checks each directory again, using host then legacy project 
   assert.equal(render().get('Message').value, 'for A')
   assert.equal(render().get('Send').disabled, false)
   render().get('Codex CLI · m1 · high').onClick()
-  assert.equal(render().get('Reasoning effort').value, 'high')
+  assert.equal(render().get('High')['aria-pressed'], true)
   assert.doesNotMatch(render().text, /obsolete|c2|Server/)
   assert.equal(requests, 2)
   assert.ok(calls.every(c => ['session', 'state', 'catalog'].includes(c.op)))
@@ -509,6 +841,28 @@ test('A4/A6: first verified choice stays stable, is selected only on submit and 
   assert.equal(writes().at(-1).text, 'say hello')
 })
 
+test('SPEC-3: refresh and Escape cannot silently switch the first verified assistant', async t=>{
+  const delayed=Promise.withResolvers()
+  let second=false
+  const {mount,calls}=conversation(t,req=>{
+    if (req.op==='catalog') {
+      if (req.assistant==='codex') return second ? delayed.promise : codexModels
+      if (req.assistant==='claude' && second) return {models:[{id:'c1'}]}
+      return unavailable
+    }
+    return req.op==='select' ? {id:session.id} : {turnId:'sent'}
+  },{id:session.id,projectId:project.id,hasHistory:false})
+  const render=mount(composer,{sessionId:session.id})
+  render(); await settle(); change(render().get('Message'),'test'); await settle()
+  render().get('Codex CLI · m1').onClick()
+  second=true;render().get('Refresh').onClick();await settle()
+  render().nodes.find(n=>n.type==='menu').onClose()
+  assert.equal(render().get('Send').disabled,true)
+  delayed.resolve(codexModels);await settle()
+  await render().get('Send').onClick()
+  assert.deepEqual(calls.filter(r=>r.op==='send').map(r=>r.assistant),['codex'])
+})
+
 test('A4/A5: refresh immediately revokes the old model for both input paths, even for queued handlers', async t => {
   const after = Promise.withResolvers()
   let refreshed = false
@@ -526,7 +880,7 @@ test('A4/A5: refresh immediately revokes the old model for both input paths, eve
   render().get('Refresh').onClick()
   assert.ok(render().get('Apply').disabled)
   await oldApply.onClick()
-  render().get('Cancel').onClick()
+  render().nodes.find(n => n.type === 'menu').onClose()
   await old.get('Send').onClick()
   old.get('Message').onKeyDown(enter)
   after.resolve({ models: [{ id: 'replacement' }] }); await settle()
@@ -565,7 +919,7 @@ test('SPEC01: rejected select or send rechecks a withdrawn model without falling
   }
 })
 
-test('STD02/SPEC04: slow selection locks every dialog exit until the server confirms', async t => {
+test('STD02/SPEC04: slow selection locks every picker exit until the server confirms', async t => {
   const pending = Promise.withResolvers(), current = { ...session }
   const { mount, calls } = conversation(t, req => req.op === 'catalog'
     ? req.assistant === 'codex' ? codexModels : unavailable
@@ -575,16 +929,20 @@ test('STD02/SPEC04: slow selection locks every dialog exit until the server conf
   render().get('Codex CLI · m1 · high').onClick()
   render().get('Codex CLI · m2').onClick()
   const applied = render().get('Apply').onClick()
-  const dialog = render()
-  for (const control of ['Close', 'Cancel', 'Manage remote connections', 'Refresh', 'Apply']) {
-    assert.ok(dialog.get(control).disabled, control)
+  const picker = render()
+  let focusReturns = 0
+  picker.get('Codex CLI · m1 · high').ref.current = { focus() { focusReturns++ } }
+  for (const control of ['Codex CLI · m1 · high', 'Claude Code', 'Host settings', 'Refresh', 'Apply']) {
+    assert.ok(picker.get(control).disabled, control)
   }
-  dialog.nodes.find(n => n.type === 'dialog').onCancel({ preventDefault() {} })
-  assert.ok(render().get('Cancel').disabled)
+  picker.nodes.find(n => n.type === 'menu').onClose()
+  assert.ok(render().get('Apply').disabled)
   assert.ok(render().get('Send').disabled)
   Object.assign(current, { model: 'm2', effort: undefined })
   pending.resolve({ id: current.id }); await applied
-  assert.ok(!render().nodes.some(n => n.type === 'dialog'))
+  assert.equal(focusReturns, 0, 'the busy trigger is still disabled before the next render')
+  assert.ok(!render().nodes.some(n => n.type === 'menu'))
+  assert.equal(focusReturns, 1)
   render().get('Codex CLI · m2')
   assert.equal(render().get('Message').value, 'stay')
   assert.equal(calls.filter(c => c.op === 'select').length, 1)
@@ -607,11 +965,15 @@ test('A6: cancel or explicitly confirm a new session without forwarding history 
   await settle()
   for (const action of ['Cancel', 'Start new session']) {
     render().get('Codex CLI · m1 · high').onClick()
-    assert.match(render().text, /Google Antigravity CLI.*Sign in to the assistant/)
+    render().get('Google Antigravity CLI').onClick()
+    assert.match(render().text, /Sign in to the assistant/)
+    render().get('Claude Code').onClick()
     render().get('Claude Code · Remote default').onClick()
     assert.doesNotMatch(render().text, /Reasoning effort/)
     await render().get('Apply').onClick()
     assert.match(render().text, /History stays/)
+    assert.ok(!render().nodes.some(n => n.type === 'menu'))
+    assert.ok(!calls.some(c => c.op === 'select'))
     assert.deepEqual(opened, [])
     await render().get(action).onClick()
     assert.equal(render().get('Message').value, 'stay here')
@@ -646,9 +1008,9 @@ test('A4: a withdrawn model needs explicit reselection even when only the remote
 test('A5: query failures are not defaults; no target can send until a refreshed protocol allows a model', async t => {
   let restored = false
   const fresh = { id: session.id, projectId: project.id }
-  const { mount, calls } = conversation(t, req => {
+  const { mount, calls, opened } = conversation(t, req => {
     if (req.op === 'catalog' && restored) return req.assistant === 'codex' ? { ...codexModels, manual: true } : unavailable
-    return req.assistant === 'codex' ? { error: 'Timeout', code: 'timeout' } :
+    return req.assistant === 'codex' ? { error: 'private', code: 'timeout', stage: 'assistants' } :
       req.assistant === 'claude' ? { error: 'No data', code: 'unknown' } : unavailable
   }, fresh)
   const render = mount(composer, { sessionId: session.id })
@@ -659,14 +1021,21 @@ test('A5: query failures are not defaults; no target can send until a refreshed 
   await render().get('Send').onClick()
   render().get('Message').onKeyDown(enter)
   render().get('Choose assistant and model').onClick()
-  assert.match(render().text, /Codex CLI.*Connection timed out.*Claude Code.*Cannot load models/)
+  assert.match(render().text, /Assistant check timed out.*retry/)
+  assert.doesNotMatch(render().text, /private|SSH connection timed out|network/)
+  render().get('Claude Code').onClick()
+  assert.match(render().text, /Cannot load models/)
   assert.doesNotMatch(render().text, /Remote default|Enter model ID|Outcome unknown/)
   assert.ok(render().get('Apply').disabled)
-  assert.ok(render().get('Manage remote connections'))
+  render().get('Host settings').onClick()
+  assert.deepEqual(opened, ['nexus'])
+  assert.ok(!render().nodes.some(n => n.type === 'menu'))
+  render().get('Choose assistant and model').onClick()
   restored = true
+  render().get('Codex CLI').onClick()
   render().get('Refresh').onClick(); render(); await settle()
   assert.doesNotMatch(render().text, /Enter model ID/)
-  render().get('Cancel').onClick()
+  render().nodes.find(n => n.type === 'menu').onClose()
   assert.equal(render().get('Message').value, 'not yet')
   assert.equal(render().get('Send').disabled, false)
   assert.ok(calls.every(c => ['catalog', 'session', 'state'].includes(c.op)))
@@ -688,6 +1057,8 @@ test('A5: a stale effort cannot fall back; manual IDs require explicit support a
   render().get('Message').onKeyDown(enter)
   render().get('Codex CLI · m1 · retired').onClick()
   assert.ok(render().get('Apply').disabled)
+  assert.doesNotMatch(render().text, /Enter model ID/)
+  render().get('Claude Code').onClick()
   assert.equal(render().nodes.filter(n => n.type === 'input' && n['aria-label'] === 'Enter model ID').length, 1)
   change(render().get('Enter model ID'), '-not-allowed')
   assert.ok(render().get('Apply').disabled)
@@ -776,7 +1147,7 @@ test('SPEC01: late rejection rechecks the rolled-back choice before allowing ret
   assert.equal(calls.filter(c => c.op === 'send').length, 1)
 })
 
-test('A6/A7: rejected or uncertain turns restore only the submitted draft, never a previous turn or another draft', async t => {
+test('SPEC-5: restore a rejected prompt but never put an uncertain submitted turn back in the editor', async t => {
   const current = { ...session }, turns = [{ ...turn, status: 'failed' }]
   const { mount, calls, poll } = conversation(t, req => {
     if (req.op === 'catalog') return req.assistant === 'codex' ? codexModels : unavailable
@@ -804,10 +1175,11 @@ test('A6/A7: rejected or uncertain turns restore only the submitted draft, never
     Object.assign(current, session, { busy: false })
     if (text === 'unknown') Object.assign(current, { readOnly: 'lost', readOnlyCode: 'unknown' })
     await poll(); render()
-    assert.equal(render().get('Message').value, text === 'edited' ? 'new draft' : text)
+    assert.equal(render().get('Message').value, text === 'edited' ? 'new draft' : text === 'unknown' ? '' : text)
     render().get('Codex CLI · m1 · high')
   }
   assert.match(render().text, /Outcome unknown/)
+  assert.equal(render().get('Message').readOnly,true)
   render().get('Message').onKeyDown(enter)
   assert.deepEqual(calls.filter(c => c.op === 'send').map(c => [c.model, c.effort]),
     [['m2', undefined], ['m1', 'high'], ['m1', 'high']])
@@ -824,7 +1196,8 @@ test('A6: only the current session and live approval can be answered; double cli
   const render = mount(composer, { sessionId: session.id })
   render()
   await settle()
-  assert.match(render().text, /Studio · \/srv\/api.*Write report\.txt/)
+  assert.match(render().text, /studio · \/srv\/api.*Write report\.txt/)
+  assert.match(render().text, /Studio · \/srv\/api/)
   assert.ok(render().get('Codex CLI · m1 · high').disabled)
   const approve = render().get('Allow once').onClick
   const reject = render().get('Deny').onClick
@@ -871,8 +1244,18 @@ test('A7: an interrupt request is not a confirmed stop; unknown results remain r
   assert.deepEqual(opened, ['nexus-next'])
 })
 
+test('A12: a permanently detached history never starts a model query or offers recovery', async t => {
+  const { mount, calls } = conversation(t, () => codexModels, { ...session, readOnly:'Archived', readOnlyCode:'history' })
+  const render = mount(composer,{sessionId:session.id})
+  render(); await settle(); const view = render(); await settle()
+  assert.equal(calls.some(c=>c.op==='catalog'),false)
+  assert.doesNotMatch(view.text,/Check remote status/)
+  assert.equal(view.get('Message').readOnly,true)
+  assert.ok(view.get('Send').disabled)
+})
+
 test('S4: prefer protocol reason codes to host-language diagnostics in English', async t => {
-  const locked = { ...session, readOnly: '只读原因', readOnlyCode: 'history' }
+  const locked = { ...session, readOnly: '只读原因', readOnlyCode: 'unverified' }
   const failed = { ...turn, status: 'failed', events: [{ type: 'error', code: 'rejected', text: '拒绝原因' }] }
   const { mount } = conversation(t, () => ({ error: '主机不可达', code: 'unreachable' }), locked, [failed])
   const render = mount(composer, { sessionId: session.id })
