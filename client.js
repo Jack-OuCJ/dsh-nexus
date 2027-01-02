@@ -1,11 +1,15 @@
 window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
   const { createElement: h, useEffect, useRef, useState, useSyncExternalStore } = require('react')
+  const UI = require('@deepseek-ai/dsh-client-olumi-ui/client')
   const ns = 'nexus'
   const labels = {
     connections: ['远端连接', 'Remote connections'], manage: ['管理远端连接', 'Manage remote connections'],
     hint: ['管理 SSH 主机与编程助手，不用于设备配对。', 'Manage SSH hosts and coding assistants here, separately from device pairing.'],
     upgrade: ['请升级 olumi 以使用远端环境', 'Upgrade olumi to use remote environments'],
-    local: ['本地环境', 'Local environment'], environment: ['选择环境', 'Choose environment'],
+    local: ['本地', 'Local environment'], environment: ['选择环境', 'Choose environment'],
+    localHint: ['当前设备', 'This device'],
+    details: ['查看明细', 'View details'],
+    inUse: ['有会话正在运行或等待审批，请结束后再解除关联。','End the active turn or approval before unlinking.'],
     projects: ['远端项目', 'Remote projects'], projectCount: [' 个项目', ' project(s)'], sessionCount: [' 个会话', ' session(s)'],
     empty: ['选择远端环境和工作目录后，项目会显示在这里。', 'Choose a remote environment and directory to add a project.'],
     recent: ['最近目录', 'Recent directories'], home: ['主目录', 'Home'], root: ['根目录', 'Root'], up: ['上一级', 'Up'],
@@ -55,16 +59,21 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
     err_invalid: ['请核对主机、路径和选项。', 'Check the host, directory and options.'],
     'err_host-key': ['主机密钥未受信或已改变，请先用系统 SSH 核实。', 'Host key untrusted or changed. Verify it with system SSH first.'],
     err_auth: ['SSH 认证失败，请检查系统 SSH 配置。', 'Authentication failed. Check your system SSH configuration.'],
-    err_timeout: ['连接超时。', 'Connection timed out.'], err_unreachable: ['主机不可达。', 'Host unreachable.'],
+    err_timeout: ['SSH 连接超时。', 'SSH connection timed out.'], err_unreachable: ['主机不可达。', 'Host unreachable.'],
+    assistantTimeout: ['助手响应超时，请检查远端助手后重试。', 'Assistant check timed out. Check the remote assistant and retry.'],
     err_missing: ['找不到目标或可执行文件。', 'Target or executable not found.'],
     err_path: ['目录无效或无法访问。', 'Invalid or inaccessible directory.'],
     err_storage: ['无法保存最新进度，请检查磁盘空间。', 'Cannot save progress. Check disk space.'],
+    err_internal: ['无法完成请求，请刷新并核对当前状态。','Request failed. Refresh and check the current state.'],
     err_identity: ['远端绑定已改变，请重新登记。', 'Remote binding changed. Register it again.'],
     err_login: ['请先在远端登录助手。', 'Sign in to the assistant on the remote host.'],
     err_unsupported: ['当前版本不支持此协议。', 'This version does not support the protocol.'],
     'err_new-session': ['此会话不支持切换模型或档位。已保留原选择，请另开会话。',
       'This session cannot switch model or effort. The previous selection was kept. Start a new session.'],
     err_history: ['无法恢复远端历史，原会话保留为只读。', 'History unavailable. The original session is read-only.'],
+    err_unverified: ['无法核对原生会话，历史暂时只读。请重试或另开会话。', 'History unavailable. Check again or start a new session.'],
+    err_environment: ['SSH 已连接，但无法识别远端运行环境。请检查非交互登录环境后重试。','SSH connected. Check the non-interactive login shell and try again.'],
+    err_powershell: ['SSH 已连接到 Windows。请确认远端能运行 powershell.exe，然后重试。','SSH connected to Windows. Check that powershell.exe can run, then try again.'],
     err_busy: ['目标正在使用，请稍后重试。', 'Target busy. Try again later.'],
     err_rejected: ['远端拒绝请求，请检查模型、档位与登录状态。', 'Model rejected or unavailable. Check model, effort and sign-in.'],
     err_unknown: ['执行结果未知，未重发请求。请核对远端状态或新建会话。', 'Outcome unknown. Nothing was resent. Check the remote status or start a new session.'],
@@ -75,6 +84,31 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
     catalogSettings: ['管理远端连接', 'Manage remote connections'],
     invalidId: ['请输入有效的模型 ID，或选择远端默认。', 'Enter a valid model ID or choose the remote default.'],
     modelEffort: ['跟随模型', 'Model default'],
+    manageHost: ['管理', 'Manage'], autoDetect: ['自动识别 Windows、macOS 和 Linux。', 'Windows, macOS and Linux are detected automatically.'],
+    useSSH: ['使用已有的 SSH 配置连接主机，打开远端项目和编程助手。', 'Use your existing SSH configuration to open remote projects and coding assistants.'],
+    specifyPaths: ['指定助手路径', 'Set assistant paths'], autoFind: ['自动查找', 'Detect automatically'],
+    nameHint: ['留空时使用 SSH 目标', 'Defaults to the SSH target'], targetFixed: ['更换 SSH 目标请另加主机。', 'Add another host to change the SSH target.'],
+    pathImpact: ['修改路径后，该助手的已有会话将转为只读。', 'If you change a path, that assistant’s history will become read-only.'],
+    assistantsTitle: ['编程助手', 'Coding assistants'],
+    retrySave: ['重新测试并保存', 'Retest and save'],
+    shellFailed: ['PowerShell 启动失败', 'PowerShell failed to start'], saveFailed: ['保存失败', 'Save failed'],
+    probeFailed: ['检测失败', 'Check failed'], runtimeFailed: ['运行环境检测失败', 'Runtime check failed'],
+    homeFailed: ['目录检测失败', 'Directory check failed'], sshFailed: ['SSH 检测失败', 'SSH check failed'],
+    sshPassed: ['SSH 认证通过', 'SSH authentication passed'], runtimePassed: ['运行环境检测通过', 'Runtime check passed'],
+    homePassed: ['主目录检测通过', 'Home directory check passed'],
+    checkNetwork: ['请检查主机和网络后重试。', 'Check the host and network and retry.'],
+    checkHome: ['请检查远端主目录及访问权限。', 'Check the remote home directory and access permissions.'],
+    checking_ssh: ['正在验证 SSH…', 'Checking SSH…'], checking_environment: ['正在检测运行环境…', 'Checking runtime…'],
+    checking_path: ['正在检查主目录…', 'Checking home directory…'], checking_assistants: ['正在检测编程助手…', 'Checking assistants…'],
+    checking_storage: ['正在保存…', 'Saving…'],
+    waitingSave: ['取消未确认，正在等待保存结果…', 'Cancellation not confirmed. Waiting for the save result…'],
+    launch: ['启动失败，请检查助手路径和执行权限。','Launch failed. Check the executable path and permissions.'],
+    err_launch: ['无法启动助手，请检查路径和执行权限。','Cannot start the assistant. Check the executable path and permissions.'],
+    testConnection: ['测试连接', 'Test connection'], lastChecked: ['上次检测', 'Last checked'],
+    noCheckTime: ['暂无检测时间', 'No check time recorded'],
+    openDirectory: ['打开目录', 'Open directory'],
+    pickerTitle: ['助手与模型', 'Assistant and model'], pickerSettings: ['主机设置', 'Host settings'],
+    effortDefault: ['默认', 'Default'], effort_low: ['低', 'Low'], effort_medium: ['中', 'Medium'], effort_high: ['高', 'High'],
   }
   const dictionaries = Object.fromEntries(['zh', 'en'].map((lang, i) => [lang,
     Object.fromEntries(Object.entries(labels).map(([key, value]) => [key, value[i]]))]))
@@ -82,85 +116,131 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
   const names = { codex: 'Codex CLI', claude: 'Claude Code', agy: 'Google Antigravity CLI' }
   const css = `
     .nx { --nx-text:var(--dsw-alias-label-primary); --nx-muted:var(--dsw-alias-label-secondary);
-      --nx-base:var(--dsw-alias-bg-base); --nx-accent:var(--dsw-alias-brand-primary);
+      --nx-base:var(--dsw-alias-bg-base); --nx-accent:var(--dsw-alias-state-business-primary);
       --nx-line:var(--dsw-alias-border-l3); --nx-hover:var(--dsw-alias-interactive-bg-hover);
-      min-width:0; color:var(--nx-text); font-size:14px; line-height:1.55; overflow-wrap:anywhere }
-    .nx,.nx * { box-sizing:border-box }
-    .nx-env { order:-1; flex:0 1 auto; min-width:0; max-width:42% }
-    .nx .nx-btn.nx-chip { min-height:28px; padding:4px 8px; font-size:13px; white-space:nowrap; overflow:hidden }
-    .nx .nx-chip .nx-row { min-width:0; flex-wrap:nowrap; gap:5px }
-    .nx .nx-chip svg { flex:none }
-    .nx .nx-switch { gap:4px; margin-bottom:6px; padding-right:min(26%,144px) }
-    .nx .nx-switch .nx-chip { max-width:48%; background:var(--dsw-alias-bg-layer-1); border:1px solid var(--nx-line) }
-    .nx .nx-chip:hover { background:var(--nx-hover) }
-    .nx-settings { display:grid; gap:16px; padding-block:8px 24px }
-    .nx .nx-item { border-bottom:1px solid var(--nx-line); padding-block:8px }
-    .nx .nx-path { text-align:left; overflow-wrap:anywhere; user-select:text }
-    .nx .nx-browse { max-height:32dvh; overflow:auto; border-block:1px solid var(--nx-line); padding-block:6px }
-    .nx .nx-browse .nx-btn { display:flex }
-    .nx .nx-place { display:flex; align-items:end; gap:8px; min-width:0 }
+      min-width:0; color:var(--nx-text); font:var(--dsw-font-s-14); overflow-wrap:anywhere }
+    .nx, .nx * { box-sizing:border-box }
+    .nx-env,.nx-switch { display:flex; align-items:center; gap:var(--olumi-gap-inline); min-width:0 }
+    .nx-env { order:-1; flex:none; max-width:42% }
+    .nx-switch { width:100%; max-width:100% }
+    .nx-switch > span:first-child { max-width:46% }
+    .nx .nx-chip { flex:1; overflow:hidden; text-overflow:ellipsis; justify-content:flex-start }
+    .nx .nx-path { display:block; text-align:left; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; min-width:0 }
+    .nx-path > .nx-muted { display:block }
+    .nx .nx-browse,.nx .nx-recent { max-height:30dvh; overflow:auto; border-block:1px solid var(--nx-line); padding-block:var(--olumi-gap-inline) }
+    .nx .nx-recent { max-height:16dvh }
+    .nx .nx-place { display:flex; align-items:end; gap:var(--olumi-gap-inline); min-width:0 }
     .nx .nx-place label { flex:1 }
-    .nx .nx-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
-    .nx .nx-end { justify-content:flex-end }
-    .nx .nx-col { display:grid; grid-template-columns:minmax(0,1fr); gap:16px }
-    .nx .nx-grow { min-width:0; flex:1 }
-    .nx .nx-muted { font-size:13px; color:var(--nx-muted) }
+    .nx-row { display:flex; align-items:center; gap:var(--olumi-gap-inline); flex-wrap:wrap }
+    .nx-end { justify-content:flex-end }
+    .nx-col { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--olumi-gap-field); min-width:0 }
+    .nx-grow { min-width:0; flex:1 }
+    .nx-muted { font:var(--dsw-font-xs-13); color:var(--dsw-alias-label-secondary) }
     .nx [role=alert] { color:var(--dsw-alias-state-error-primary) }
-    .nx .nx-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; border:0;
-      min-height:34px; padding:6px 10px; border-radius:8px; font:inherit; color:inherit;
-      background:transparent; cursor:pointer; max-width:100% }
-    .nx .nx-nav { width:100%; justify-content:flex-start; text-align:left; padding-inline:8px }
-    .nx .nx-list { max-height:28dvh; overflow:auto; padding:3px }
-    .nx .nx-clip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-    .nx .nx-nav svg { flex:none; color:var(--nx-muted) }
-    .nx .nx-nav[aria-current] { font-weight:600 }
-    .nx .nx-btn:hover:not(:disabled),.nx .nx-btn[aria-current] { background:var(--nx-hover) }
-    .nx .nx-btn:disabled { cursor:default; opacity:.5 }
-    .nx .nx-btn.nx-primary { background:var(--dsw-alias-button-primary-fill); color:var(--nx-base); font-weight:600 }
-    .nx .nx-btn.nx-primary:hover:not(:disabled) { background:var(--dsw-alias-button-primary-hover) }
-    .nx .nx-field { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; font-size:13px }
-    .nx .nx-field :is(input,select) { min-width:0; width:100%; font:inherit; font-size:14px; padding:8px 10px;
-      background:var(--dsw-alias-bg-layer-1); color:inherit; border:1px solid var(--nx-line); border-radius:8px }
-    .nx .nx-field :disabled { color:var(--nx-muted) }
-    .nx :is(.nx-btn,input,textarea,select,summary):focus-visible { outline:2px solid var(--nx-accent); outline-offset:1px }
-    .nx dialog { width:min(480px,calc(100vw - 32px)); max-height:calc(100dvh - 40px); margin:auto;
-      padding:20px; color:var(--nx-text); background:var(--nx-base); border:1px solid var(--nx-line);
-      border-radius:16px; overflow:auto; overscroll-behavior:contain; font:inherit }
-    .nx dialog::backdrop { background:color-mix(in srgb,var(--nx-text) 25%,transparent) }
-    .nx dialog h2 { margin:0; font-size:17px; font-weight:600 }
-    .nx progress { display:block; width:100%; height:5px; accent-color:var(--nx-accent) }
+    .nx-btn { max-width:100%; min-width:0 }
+    .nx .nx-nav { display:flex; width:100%; height:auto; min-height:36px; padding:var(--olumi-gap-inline);
+      justify-content:flex-start; text-align:left; white-space:normal; overflow-wrap:anywhere }
+    .nx .nx-nav > * { min-width:0; max-width:100% }
+    .nx-clip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+    .nx-field { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--olumi-gap-tight); font:var(--dsw-font-xs-13); min-width:0 }
+    .nx-field input { width:100%; min-width:0 }
+    .nx :is(textarea,summary):focus-visible { outline:2px solid var(--dsw-focus-ring-color,var(--nx-accent)); outline-offset:2px }
     .nx.nx-turn { width:100%; font-size:15px; line-height:1.65; padding-block:12px; user-select:text }
     .nx .nx-message { white-space:pre-wrap; margin:8px 0; overflow-wrap:anywhere }
-    .nx.nx-user { width:fit-content; max-width:88%; padding:10px 16px; border-radius:16px;
+    .nx.nx-user { width:fit-content; max-width:88%; padding:10px 16px; border-radius:var(--dsw-radius-lg);
       white-space:pre-wrap; background:var(--dsw-alias-bg-layer-2); margin:12px 0 4px auto; user-select:text }
-    .nx summary { cursor:pointer; font-size:13px; color:var(--nx-muted) }
-    .nx pre { white-space:pre-wrap; word-break:break-word; font-size:13px; max-height:32dvh;
-      overflow:auto; padding:12px; border-radius:8px; background:var(--dsw-alias-bg-layer-2); margin:6px 0 }
-    .nx.nx-composer { width:min(calc(100% - 2 * var(--dsh-composer-side-clearance,16px)),var(--dsh-composer-card-max-width,800px));
-      margin:8px auto; min-width:0 }
-    .nx .nx-target { white-space:pre-wrap; font-size:13px; margin:0 12px 8px; max-height:12dvh; overflow:auto; user-select:text }
-    .nx-switch + .nx-target { padding-right:min(26%,144px) }
-    .nx .nx-card { border:1px solid var(--nx-line); border-radius:20px; padding:10px; background:var(--nx-base);
-      box-shadow:0 2px 18px color-mix(in srgb,var(--nx-text) 6%,transparent) }
-    .nx .nx-model { color:var(--nx-muted); font-size:13px; max-width:calc(100% - 52px) }
-    .nx .nx-model::after { content:''; width:6px; height:6px; flex:none; border:solid currentColor;
-      border-width:0 1px 1px 0; transform:translateY(-2px) rotate(45deg) }
-    .nx .nx-card textarea { display:block; width:100%; resize:none; field-sizing:content; min-height:58px;
-      max-height:min(30dvh,336px); font:inherit; font-size:15px; color:var(--nx-text); padding:4px 6px; border:0;
-      background:transparent; border-radius:10px; margin-bottom:8px }
-    .nx .nx-btn.nx-send { border-radius:50%; padding:0; width:36px; height:36px; min-height:36px;
-      background:var(--dsw-alias-brand-primary-new-colorprimary-new-color); color:var(--dsw-alias-bg-base) }
-    .nx .nx-approvals { max-height:36dvh; overflow:auto; padding:6px }
-    .nx .nx-approvals section { border-left:2px solid var(--nx-accent); padding:4px 12px; margin:0 0 8px }
+    .nx summary { cursor:pointer; font:var(--dsw-font-xs-13); color:var(--nx-muted) }
+    .nx pre { white-space:pre-wrap; word-break:break-word; font-size:13px; max-height:32dvh; user-select:text;
+      overflow:auto; padding:12px; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); margin:6px 0 }
+    .nx.nx-composer { width:min(calc(100% - 2 * var(--dsh-composer-side-clearance,16px)),var(--olumi-composer-width));
+      margin:var(--olumi-gap-inline) auto; min-width:0 }
+    .nx .nx-target { display:flex; align-items:center; gap:var(--olumi-gap-inline); max-height:10dvh; overflow:auto; padding-inline:var(--olumi-gap-inline) }
+    @container olumi-composer (width > 420px) { .nx .nx-target { max-width:52cqw } }
+    .nx .nx-target svg { flex:none }
+    .nx .nx-model { max-width:100%; min-width:0; color:var(--nx-muted) }
+    .nx.nx-composer textarea { display:block; width:100%; resize:none; field-sizing:content; max-height:min(30dvh,336px);
+      color:inherit; background:transparent; border:0; padding:0; font-size:calc(15px + var(--dsh-content-font-delta,0px)) }
+    .nx .nx-new-input { min-height:3em }
+    .nx .nx-chat-input { min-height:1.5em }
+    .nx-chat-controls { display:flex; justify-content:flex-end; gap:var(--olumi-gap-inline); align-items:center; margin-top:var(--olumi-gap-tight) }
+    .nx-chat-controls .nx-model { height:auto; min-height:28px }
+    .nx-chat-controls .nx-clip { white-space:normal; overflow-wrap:anywhere }
+    .nx .nx-send { border-radius:50%; padding:0; width:36px; height:36px }
+    .nx .nx-approvals { max-height:36dvh; overflow:auto; padding:var(--olumi-gap-inline) }
+    .nx .nx-approvals section { border-inline-start:2px solid var(--nx-accent); padding:var(--olumi-gap-inline) var(--olumi-gap-field) }
     .nx .nx-approvals pre { max-height:18dvh; unicode-bidi:isolate }
-    .nx .nx-catalogs { max-height:40dvh; overflow:auto; padding:3px }
-    .nx .nx-catalogs section + section { margin-top:16px }
-    .nx .nx-catalogs .nx-btn[aria-pressed=true] { background:var(--nx-hover); font-weight:600 }
-    .nx .nx-catalog-target { white-space:pre-wrap; user-select:text; max-height:12dvh; overflow:auto }
     @media (pointer:coarse) { .nx .nx-btn { min-height:44px } }
+    .nx-hosts { container:nx-hosts / inline-size }
+    .nx-host-intro { justify-content:space-between }
+    .nx-host-intro .nx-muted { max-width:36em }
+    .nx-host { border:1px solid var(--dsw-alias-settings-card-stroke); border-radius:var(--dsw-radius-lg);
+      background:var(--dsw-alias-settings-card-fill); min-width:0 }
+    .nx-host-head { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center;
+      gap:var(--olumi-gap-inline); padding:var(--olumi-gap-inline) var(--olumi-gap-field) }
+    .nx-host .nx-host-toggle { display:flex; min-width:0; height:auto; padding:var(--olumi-gap-inline) 0;
+      text-align:start; gap:var(--olumi-gap-field); overflow-wrap:anywhere; white-space:normal }
+    .nx-host-toggle svg,.nx-host-foot svg { flex:none }
+    .nx-host-toggle strong { font:var(--dsw-font-base-strong-16) }
+    .nx-machine { display:inline-flex; color:var(--nx-muted) }
+    .nx-machine svg { width:40px; height:40px; stroke-width:1.1 }
+    .nx-host-summary { display:block; font:var(--dsw-font-xxs-12); color:var(--nx-muted); margin-top:var(--olumi-gap-tight) }
+    .nx-host-assistants { margin-inline:var(--olumi-gap-field); padding-block:var(--olumi-gap-field);
+      border-top:1px solid var(--nx-line); display:grid; gap:var(--olumi-gap-inline) }
+    .nx-host-assistant { display:grid; grid-template-columns:auto minmax(0,1fr); gap:var(--olumi-gap-inline); align-items:center }
+    .nx-host-assistant > svg { color:var(--nx-muted) }
+    .nx-host-foot { padding:var(--olumi-gap-inline) var(--olumi-gap-field); border-top:1px solid var(--nx-line);
+      border-radius:0 0 var(--dsw-radius-lg) var(--dsw-radius-lg); background:var(--dsw-alias-bg-layer-1) }
+    .nx-host-foot .nx-muted { font:var(--dsw-font-xxs-12) }
+    .nx-host .nx-btn.nx-open-directory { font-weight:600 }
+    .nx-host-detail > :is(.nx-check-error,[role=status]) { margin:0 var(--olumi-gap-field) var(--olumi-gap-field) }
+    .nx-check-error { display:grid; gap:var(--olumi-gap-inline); padding:var(--olumi-gap-field); border-radius:var(--dsw-radius-sm);
+      background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 7%,transparent) }
+    @container nx-hosts (max-width:460px) {
+      .nx-host-intro { flex-direction:column; align-items:flex-start }
+      .nx-host-head { grid-template-columns:minmax(0,1fr) auto; gap:var(--olumi-gap-tight); padding:var(--olumi-gap-inline) }
+      .nx-host-status { grid-row:2; grid-column:1/-1; padding-inline-start:40px }
+      .nx-host .nx-host-toggle { gap:var(--olumi-gap-inline) }
+      .nx-machine svg { width:32px; height:32px }
+      .nx-host-assistant { align-items:start }
+      .nx-host-assistants { gap:var(--olumi-gap-field) }
+      .nx-host-foot .nx-muted { flex-basis:100% }
+      .nx-host-foot { padding:var(--olumi-gap-inline) }
+    }
+    @media (prefers-reduced-motion:no-preference) {
+      .nx-host-detail { animation:nx-host-in var(--olumi-popup-duration) ease-out }
+      @keyframes nx-host-in { from { opacity:0 } }
+    }
+    .nx-picker-anchor { display:inline-flex; min-width:0; max-width:100% }
+    .nx-picker-anchor .nx-model { min-width:0; max-width:100%; color:var(--dsw-alias-label-secondary); font:var(--dsw-font-xs-13) }
+    .nx.nx-picker { flex:none; width:min(320px,calc(100vw - 40px)); max-width:100%; padding:var(--olumi-gap-tight);
+      font:var(--dsw-font-xs-13); color:var(--dsw-alias-label-primary) }
+    .nx-picker > .nx-row { padding-inline:var(--olumi-gap-tight) }
+    .nx-picker strong { font:var(--dsw-font-s-14); font-weight:600 }
+    .nx-picker .nx-catalog-target { font:var(--dsw-font-xxs-12); color:var(--dsw-alias-label-secondary); padding-inline:var(--olumi-gap-tight);
+      white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; max-height:12dvh; overflow:auto }
+    .nx-picker .nx-btn { min-width:0; min-height:32px; height:auto; padding:var(--olumi-gap-tight) var(--olumi-gap-inline);
+      border-radius:var(--olumi-menu-row-radius); white-space:normal; overflow-wrap:anywhere }
+    .nx-picker .nx-btn:focus-visible { outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:-2px }
+    .nx-picker .nx-btn.nx-primary { color:var(--dsw-alias-label-primary-foreground); padding-inline:var(--olumi-gap-field); border-radius:var(--dsw-radius-sm) }
+    .nx-agents,.nx-effort > div { display:flex; gap:var(--olumi-gap-tight); margin-block:var(--olumi-gap-tight) }
+    .nx-picker :is(.nx-agents,.nx-effort) .nx-btn { flex:1; padding-inline:var(--olumi-gap-tight); font:var(--dsw-font-xxs-12) }
+    .nx-agents .nx-btn > span { min-width:0; display:flex; align-items:center; justify-content:center; gap:var(--olumi-gap-tight); flex-wrap:wrap }
+    .nx-agents .nx-btn:nth-child(2) svg,.nx-models .nx-nav svg { color:var(--dsw-alias-brand-primary) }
+    .nx-picker .nx-btn[aria-pressed=true] { background:var(--dsw-alias-interactive-bg-hover); font-weight:600 }
+    .nx-models { max-height:28dvh; overflow:auto; padding-bottom:var(--olumi-gap-tight); border-bottom:1px solid var(--dsw-alias-border-l3) }
+    .nx-models .nx-nav > span { width:100% }
+    .nx-models [role=status],.nx-picker [role=alert] { padding:var(--olumi-gap-inline) }
+    .nx-effort { padding:var(--olumi-gap-field) var(--olumi-gap-tight) var(--olumi-gap-tight); font:var(--dsw-font-xxs-12); color:var(--dsw-alias-label-secondary) }
+    .nx-effort > div { background:var(--dsw-alias-bg-layer-1); border-radius:var(--dsw-radius-sm); flex-wrap:wrap }
+    .nx-picker .nx-effort .nx-btn { flex-basis:3em }
+    .nx-picker .nx-effort .nx-btn[aria-pressed=true] { background:var(--dsw-alias-bg-base); color:var(--dsw-alias-label-primary); box-shadow:var(--dsw-elevation-stroke) }
+    .nx-picker > .nx-row:last-child { margin-top:var(--olumi-gap-inline) }
+    @media (pointer:coarse) { .nx-picker .nx-btn { min-height:44px } }
   `
-  function icon(path) {
-    return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', stroke: 'currentColor', fill: 'none',
+  const terminal = 'M3 4h18v12H3z M7 20h10 M12 16v4 M7 8l2 2-2 2 M12 12h4'
+  const folder = 'M3 5h7l2 3h9v12H3z'
+  function icon(path, size = 16) {
+    return h('svg', { width: size, height: size, viewBox: '0 0 24 24', stroke: 'currentColor', fill: 'none',
       strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path }))
   }
   function projectName(data, project) {
@@ -174,25 +254,17 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
     return Object.hasOwn(labels, key) ? t(key) : fallback || t('disconnected')
   }
   function button(label, onClick, className = '', disabled = false, props = {}) {
-    return h('button', { type: 'button', className: `nx-btn ${className}`, onClick, disabled, ...props }, label)
+    return h(UI.Button, { type: 'button', className: `nx-btn ${className}`, onClick, disabled,
+      variant:className.includes('nx-primary') ? 'primary' : 'ghost', ...props }, label)
   }
   function field(label, value, set, props = {}, options) {
-    const attr = { 'aria-label': label, value, onChange: e => set(e.target.value), ...props }
-    return h('label', { className: 'nx-field' }, label, options
-      ? h('select', attr, options.map(([id, text, disabled]) => h('option', { key: id, value: id, disabled }, text)))
-      : h('input', attr))
+    return h(options ? 'div' : 'label', { className: 'nx-field' }, label, options
+      ? h(UI.Select, {label,value,onChange:set,...props,options:options.map(([id,text,disabled])=>({value:id,label:text,disabled}))})
+      : h(UI.Input, { 'aria-label': label, value, onChange: e => set(e.target.value), ...props }))
   }
-  function Dialog({ title, close, t, children, locked }) {
-    const ref = useRef(null)
-    useEffect(() => {
-      const el = ref.current
-      const previous = el?.ownerDocument.activeElement
-      el?.showModal()
-      return () => { el?.close(); if (previous?.isConnected) previous.focus({preventScroll:true}) }
-    }, [])
-    return h('dialog', { ref, 'aria-label': title, onCancel: e => { e.preventDefault(); if (!locked) close() } },
-      h('div', { className: 'nx-col' }, h('div', { className: 'nx-row' }, h('h2', { className: 'nx-grow' }, title),
-        button('×', close, '', locked, { 'aria-label': t('close') })), children))
+  function Dialog({ title, close, t, children, locked, actions, wide }) {
+    return h(UI.Dialog, { title, open:true, wide, onClose:()=>{ if (!locked) close() },
+      actions:actions ?? button(t('close'),close,'',locked) }, h('div',{className:'nx nx-col'},children))
   }
   function useAction(t) {
     const lock = useRef(false)
@@ -205,10 +277,10 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       lock.current = true
       pending(true)
       fail('')
-      try { await action(() => alive.current) } catch (e) { fail(diagnostic(t, e.code)) }
+      try { await action(() => alive.current) } catch (e) { fail(e.code === 'timeout' && e.stage === 'assistants' ? t('assistantTimeout') : diagnostic(t, e.code)) }
       finally { lock.current = false; pending(false) }
     }
-    return { busy, run, feedback: busy ? h('progress', { 'aria-label': t('busy') }) : error && h('div', { role: 'alert' }, error) }
+    return { busy, run, feedback: busy ? h(UI.StatusIndicator, {state:'ongoing',label:t('busy')}) : error && h(UI.Feedback,{title:error}) }
   }
 
   function apply(ctx) {
@@ -219,7 +291,7 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       const response = await fetch('/api/nexus', { method: 'POST', signal: controller.signal,
         headers: { 'Content-Type': 'application/json', 'X-Nexus': '1' }, body: JSON.stringify({ op, ...params }) })
       const result = await response.json()
-      if (!response.ok || result.error) throw Object.assign(new Error(result.error), { code: result.code })
+      if (!response.ok || result.error) throw Object.assign(new Error(result.error), { code: result.code, stage:result.stage })
       return result
     }
     // A composer and every command row in its transcript subscribe to the same local read.
@@ -262,32 +334,133 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       }, ({ session, turns }) => session.busy || turns.at(-1)?.status === 'running' ? 300 : 4000))
       return sessions.get(id)
     }
-    async function checkHost(op, params) {
-      try { await request(op, params) } finally { await index.refresh() }
+    const probeStages = ['ssh', 'environment', 'path', 'assistants', 'storage']
+    function probeReason(t, code) {
+      if (code === 'unknown') return t('checkNetwork')
+      const hint = ['timeout', 'unreachable'].includes(code) ? 'checkNetwork' : code === 'path' ? 'checkHome' : null
+      return [diagnostic(t, code), hint && t(hint)].filter(Boolean).join(' ')
+    }
+    function probeError(t, {stage, code}) {
+      const title = code === 'powershell' ? 'shellFailed' : code === 'storage' ? 'saveFailed'
+        : ['invalid','busy','duplicate','stale'].includes(code) ? 'probeFailed'
+        : ({ssh:'sshFailed', environment:'runtimeFailed', path:'homeFailed'})[stage] ?? 'probeFailed'
+      const passed = ['sshPassed', 'runtimePassed', 'homePassed'].filter((_, i) => i < probeStages.indexOf(stage))
+      return h('div', {className:'nx-check-error'},
+        passed.length > 0 && h(UI.StatusIndicator, {state:'done', label:passed.map(key => t(key)).join(' · ')}),
+        h(UI.Feedback, {title:t(title), description:probeReason(t,code)}))
+    }
+    function useProbe(t) {
+      const active = useRef(null)
+      const [stage, progress] = useState(null)
+      const [error, fail] = useState(null)
+      function abandon() {
+        const probe = active.current
+        if (!probe) return
+        active.current = null
+        clearTimeout(probe.timer)
+        if (probe.started && !probe.finished && !probe.cancelling) request('cancelProbe', {requestId:probe.id}).catch(() => {})
+      }
+      useEffect(() => { progress(null); return abandon }, [])
+      async function stop(close) {
+        const probe = active.current
+        if (!probe) return close?.()
+        if (probe.finished || probe.cancelling) return
+        probe.cancelling = true
+        probe.onCancelled = close
+        clearTimeout(probe.timer)
+        if (probe.started) {
+          const result = await request('cancelProbe',{requestId:probe.id}).catch(()=>null)
+          if (active.current !== probe || probe.finished) return
+          if (!result?.cancelled) {
+            probe.cancelling = false
+            progress('waitingSave')
+            return
+          }
+        }
+        active.current = null
+        progress(null)
+        close?.()
+      }
+      async function start(op, params, done) {
+        if (active.current) return
+        const probe = active.current = {id:crypto.randomUUID()}
+        const requestId = probe.id
+        fail(null)
+        progress('busy')
+        async function poll() {
+          clearTimeout(probe.timer)
+          const result = await request('probeStatus', {requestId}).catch(() => null)
+          if (active.current !== probe || probe.finished || probe.cancelling) return
+          if (probeStages.includes(result?.stage)) progress(`checking_${result.stage}`)
+          probe.timer = setTimeout(poll, 350)
+        }
+        let failure
+        try {
+          await request('prepareProbe',{requestId})
+          if (active.current !== probe) {
+            await request('cancelProbe',{requestId})
+            return
+          }
+          probe.started = true
+          probe.timer = setTimeout(poll, 250)
+          await request(op, {...params, requestId})
+        } catch (e) { failure = e }
+        if (active.current !== probe) return
+        if (probe.cancelling && ['closed','stale'].includes(failure?.code)) {
+          active.current = null
+          progress(null)
+          probe.onCancelled?.()
+          return
+        }
+        probe.finished = true
+        clearTimeout(probe.timer)
+        if (!failure || op === 'testHost') await index.refresh()
+        if (active.current !== probe) return
+        active.current = null
+        progress(null)
+        // The refreshed record owns persisted failures. A later successful edit
+        // must not leave a second copy of an obsolete error on its card.
+        if (failure) {
+          const record = op === 'testHost' && index.read().data?.hosts.find(host => host.id === params.id)
+          if (!failure.code || record?.connection !== failure.code) fail(failure)
+        } else done?.()
+      }
+      const feedback = stage ? h(UI.StatusIndicator, {state:'ongoing', label:t(stage)}) : error && probeError(t,error)
+      return {busy:!!stage, start, error, feedback, stop}
     }
     function connection(t, { connection, assistants }) {
       if (!connection) return t('unchecked')
+      if (['environment','powershell','path'].includes(connection)) return `${t('sshPassed')} · ${probeReason(t, connection)}`
       if (connection !== 'ready') return connection === 'unknown' ? t('failedCheck')
-        : `${t('failedCheck')} · ${diagnostic(t, connection)}`
+        : `${t('failedCheck')} · ${probeReason(t, connection)}`
       return Object.values(assistants).some(a => a.status === 'ready') ? t('verified') : `${t('verified')} · ${t('attention')}`
     }
     function HostForm({ t, host, aliases, saved, cancel }) {
       const [name, rename] = useState(host?.name ?? '')
       const [target, change] = useState(host?.target ?? '')
       const [paths, edit] = useState(host?.paths ?? {})
-      const { busy, run, feedback } = useAction(t)
-      const save = () => run(async live => {
-        await checkHost('saveHost', { id: host?.id, name: name.trim() || target.trim(), target: target.trim(), paths })
-        if (live()) saved(target.trim())
-      })
-      return h('div', { className: 'nx-col' },
-        field(t('target'), target, change, { disabled: !!host || busy, list: 'nx-aliases', placeholder: t('targetHint') }),
-        h('datalist', { id: 'nx-aliases' }, aliases.map(value => h('option', { key: value, value }))),
-        field(t('name'), name, rename, { disabled: busy, placeholder: target }),
-        host && h('div', { className: 'nx-col' }, t('executable'), Object.keys(host.assistants).map(key =>
-          h('div', { key }, field(names[key], paths[key] ?? '', value => edit({ ...paths, [key]: value || undefined }), { disabled: busy })))),
-        feedback, h('div', { className: 'nx-row nx-end' }, button(t('cancel'), cancel),
-          button(t('save'), save, 'nx-primary', busy || !target.trim())))
+      const [expanded, expand] = useState(false)
+      const { busy, start, error, feedback, stop } = useProbe(t)
+      const close = () => stop(cancel)
+      const save = () => start('saveHost', {id:host?.id, name:name.trim() || target.trim(), target:target.trim(), paths},
+        () => saved(target.trim()))
+      return h(UI.Dialog, { open:true, onClose:close, title:t(host ? 'editHost' : 'newHost'), actions:[
+        button(t('cancel'), close, '', false, {key:'cancel'}),
+        button(t(error ? 'retrySave' : 'save'), save, 'nx-primary', busy || !target.trim(), {key:'save'}),
+      ] }, h('div', {className:'nx nx-col'},
+        h('div', {className:'nx-muted'}, t(host ? 'targetFixed' : 'autoDetect')),
+        host ? field(t('target'), target, change, {readOnly:true}) : h('div', {className:'nx-field'}, t('target'),
+          h(UI.Combobox, { label:t('target'), value:target, onChange:change, allowCustom:true, busy,
+            options:aliases.map(value => ({value, label:value})), emptyLabel:t('targetHint') }),
+          h('span', {className:'nx-muted'}, t('targetHint'))),
+        field(t('name'), name, rename, {disabled:busy, placeholder:target || t('nameHint'), 'data-modal-autofocus':host ? true : undefined}),
+        h('div', null, button(t('specifyPaths'), () => expand(!expanded), '', busy,
+          {'aria-expanded':expanded, icon:icon(expanded ? 'M6 9l6 6 6-6' : 'M9 6l6 6-6 6')})),
+        expanded && h(UI.SettingsGroup, {title:t('executable')},
+          host && h('span', {className:'nx-muted'}, t('pathImpact')),
+          Object.keys(names).map(key => h('div', {key}, field(names[key], paths[key] ?? '',
+            value => edit({...paths, [key]:value || undefined}), {disabled:busy, placeholder:t('autoFind'), spellCheck:false, dir:'ltr'})))),
+        feedback))
     }
     const controls = 'conversation.composer.controls'
     function supported() {
@@ -341,26 +514,36 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         index.refresh()
         if (live()) enter(id)
       })
-      const parent = path.slice(0,path.lastIndexOf('/')) || '/'
-      return h(Dialog, { title:t('directory'), close, t, locked:busy },
-        h('strong',null,host.name,' · ',host.target),
+      const windows = host.environment?.platform === 'windows'
+      const root = windows ? path.match(/^[a-z]:[\\/]/i)?.[0] : '/'
+      const separator = windows ? '\\' : '/'
+      const normalized = windows ? path.replaceAll('/', separator) : path
+      const parent = root && path.startsWith(root) && path !== root
+        ? normalized.slice(0, Math.max(root.length, normalized.lastIndexOf(separator,normalized.length-2))) : null
+      return h(Dialog, { title:t('directory'), close, t, locked:busy, wide:true,
+        actions:[button(t('cancel'),close,'',busy,{key:'cancel'}),
+          button(t(view.resolved?'confirmPath':'saveProject'),confirm,'nx-primary',busy || !!view.loading || !path,{key:'select'})] },
+        h(UI.ListRow,{icon:icon(terminal),label:host.name,description:host.target}),
         h('form',{className:'nx-place',onSubmit:e=>{ e.preventDefault(); if (!busy && path) browse(path) }},
-          field(t('path'),path,edit,{disabled:busy,dir:'ltr',spellCheck:false}),
+          field(t('path'),path,edit,{disabled:busy,dir:'ltr',spellCheck:false,'data-modal-autofocus':true,
+            onKeyDown:e=>{if(e.key==='Enter' && (e.nativeEvent.isComposing || e.nativeEvent.keyCode===229)) e.preventDefault()}}),
           button(t('browse'),()=>browse(path),'',busy || !path)),
-        h('div',{className:'nx-row'},button(t('up'),()=>browse(parent),'',busy || path==='/' || !path.startsWith('/')),
-          button(t('home'),()=>browse('~'),'',busy),button(t('root'),()=>browse('/'),'',busy)),
-        recent.length>0 && h('details',null,h('summary',null,t('recent')),recent.map(p=>
-          button(p.path,()=>browse(p.path),'nx-nav nx-path',busy,{key:p.id}))),
-        view.loading && h('progress',{'aria-label':t('loading')}),
-        view.error && h('div',{role:'alert'},view.error),
+        h('div',{className:'nx-row'},button(t('up'),()=>browse(parent),'',busy || !parent),
+          button(t('home'),()=>browse('~'),'',busy),button(t('root'),()=>browse(root),'',busy || !root)),
+        recent.length>0 && h('div',{className:'nx-recent'},h('strong',null,t('recent')),recent.map(p=>
+          button(p.path,()=>browse(p.path),'nx-nav nx-path',busy,{key:p.id,title:p.path}))),
+        view.loading && h(UI.StatusIndicator,{state:'ongoing',label:t('loading')}),
+        view.error && h(UI.Feedback,{title:view.error}),
         view.paths && h('div',{className:'nx-browse'},view.paths.length ? view.paths.map(item=>
-          button(item.slice(item.lastIndexOf('/')+1),()=>browse(item),'nx-nav',busy,{key:item,title:item})) : t('noDirs')),
+          button(h(UI.ListRow,{icon:icon(folder),label:item.slice(item.lastIndexOf(separator)+1)}),
+            ()=>browse(item),'nx-nav',busy,{key:item,title:item})) : t('noDirs')),
         h('div',{role:'status',className:'nx-path'},view.resolved ? t('resolved') : t('current'),h('div',{dir:'ltr'},path)),
-        feedback, h('div',{className:'nx-row nx-end'},button(t('cancel'),close,'',busy),
-          button(t(view.resolved?'confirmPath':'saveProject'),confirm,'nx-primary',busy || view.loading || !path)))
+        feedback)
     }
     function Remove({ t, projects, data, host, cancel, close }) {
       const { busy, run, feedback } = useAction(t)
+      const affected = data.sessions.filter(s=>projects.some(p=>p.id===s.projectId))
+      const inUse = affected.some(s=>s.busy)
       const remove = () => run(async live => {
         const ids = projects.map(p => p.id)
         const sessions = data.sessions.filter(s => ids.includes(s.projectId)).map(s => s.id)
@@ -368,61 +551,130 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         await index.refresh()
         if (live()) close()
       })
-      return h(Dialog, { t, title: t(host ? 'removeHost' : 'removeProject'), close: cancel },
+      return h(Dialog, { t, title: t(host ? 'removeHost' : 'removeProject'), close: cancel, locked:busy,
+        actions:[button(t('cancel'),cancel,'',busy,{key:'cancel','data-modal-autofocus':true}),
+          button(t('unlink'),remove,'nx-primary',busy || inUse,{key:'unlink'})] },
         host && h('strong', null, `${host.name} · ${host.target}`), t('impact'),
-        h('strong',null,`${projects.length}${t('projectCount')} · ${data.sessions.filter(s=>projects.some(p=>p.id===s.projectId)).length}${t('sessionCount')}`),
-        projects.map(p => h('div', { key: p.id }, projectName(data, p), ' · ', p.path,
-          data.sessions.filter(s => s.projectId === p.id).map(s => h('div', { className: 'nx-muted', key: s.id }, s.title)))),
-        feedback, h('div', { className: 'nx-row nx-end' }, button(t('cancel'), cancel), button(t('unlink'), remove, 'nx-primary', busy)))
+        h('strong',null,`${projects.length}${t('projectCount')} · ${affected.length}${t('sessionCount')}`),
+        !!projects.length && h('details',null,h('summary',null,t('details')),projects.map(p =>
+          h('div', { key: p.id,className:'nx-path' }, projectName(data, p), ' · ', p.path,
+            affected.filter(s=>s.projectId===p.id).map(s=>h('div',{className:'nx-muted',key:s.id},s.title))))),
+        inUse && h(UI.Feedback,{title:t('inUse')}), feedback)
     }
     function Project({ project, data, t, close }) {
       const [removing, remove] = useState(false)
       const { busy, run, feedback } = useAction(t)
       const sessions = data.sessions.filter(s => s.projectId === project.id)
       const open = id => { ctx.uiWorkspace.openSession(id); close() }
+      const history = s => run(async live => {
+        if (s.hasHistory && !s.busy && !s.readOnly) {
+          try { await request('resume',{id:s.id}) }
+          catch (error) {
+            // A rejected verification locks the persisted history. A lost response is not a verdict.
+            if (!error.code) throw error
+          }
+          await sessionStore(s.id).refresh()
+        }
+        if (live()) open(s.id)
+      })
       const create = () => run(async live => {
         const { id } = await request('create', { projectId: project.id, deferChoice:true })
         index.refresh()
         if (live()) open(id)
       })
       if (removing) return h(Remove, { t, data, projects: [project], cancel: () => remove(false), close })
-      return h(Dialog, { t, title: projectName(data, project), close },
-        h('div', null, project.path), h('div', { className: 'nx-row' },
-          supported() ? button(t('newSession'), create, 'nx-primary', busy) : t('upgrade'), button(t('removeProject'), () => remove(true), '', busy)),
+      return h(Dialog, { t, title: projectName(data, project), close, locked:busy, wide:true,
+        actions:[button(t('removeProject'), () => remove(true), '', busy || sessions.some(s=>s.busy),{key:'remove'}),
+          button(t('close'),close,'',busy,{key:'close'}),
+          supported() ? button(t('newSession'),create,'nx-primary',busy,{key:'create'}) : t('upgrade')] },
+        h('div', {className:'nx-path'}, project.path),
         feedback, h('section', null, h('strong', null, t('history')),
-          sessions.map(s => button(`${s.title} · ${names[s.assistant] ?? 'Nexus'}`, () => open(s.id), 'nx-nav', busy, { key: s.id })),
+          sessions.map(s => button(h(UI.ListRow,{label:s.title,description:names[s.assistant] ?? 'Nexus'},
+            s.readOnly ? t('readOnly') : s.busy ? t('running') : null), () => history(s), 'nx-nav', busy,
+            { key: s.id, 'aria-label':`${s.title} · ${names[s.assistant] ?? 'Nexus'}` })),
           h('div', { className: 'nx-muted' }, t('exclusive'))))
     }
-    function Manager({ data, t }) {
+    function Manager({ data, t, enter }) {
       const [target, choose] = useState(data.hosts[0]?.target)
       const [edit, editing] = useState(null)
-      const host = data.hosts.find(item => item.target === target) ?? data.hosts[0]
-      const { busy, run, feedback } = useAction(t)
       const done = value => { choose(value); editing(null) }
       const close = () => editing(null)
-      const add = button(t('newHost'), () => editing('new'), 'nx-primary', busy)
-      if (edit === 'remove' && host) return h(Remove, { t, projects:data.projects.filter(p=>p.hostId===host.id), data, host, close, cancel:close })
-      if (edit) return h(Dialog, { title: t(edit === 'edit' ? 'editHost' : 'newHost'), close, t },
-        h(HostForm, { t, host: edit === 'edit' ? host : null, aliases: data.aliases, saved: done, cancel:close }))
-      if (!host) return h('div',null,add)
-      return h('div', {className:'nx-col'},
-        field(t('host'), host.target, choose, { disabled: busy }, data.hosts.map(item => [item.target, `${item.name} · ${item.target}`])),
-        h('div', { className: 'nx-muted' }, connection(t, host)),
-        h('div', { className: 'nx-row' }, add,
-          button(t('editHost'), () => editing('edit'), '', busy), button(t('removeHost'), () => editing('remove'), '', busy)),
-        Object.entries(host.assistants).map(([assistant, info]) => h('div', { className: 'nx-row nx-item', key: assistant },
-          h('div', { className: 'nx-grow' }, names[assistant], h('div', { className: 'nx-muted' }, t(info.status), info.version && ` · ${info.version}`)),
-          button(t('retest'), () => run(() => checkHost('testHost', { id: host.id, assistant })),
-            '', busy, { 'aria-label': `${t('retest')} ${names[assistant]}` }))), feedback)
+      let dialog
+      if (edit?.action === 'directory') dialog = h(Directory, {t, host:edit.host, data, close, enter})
+      else if (edit?.action === 'remove') dialog = h(Remove, {t, host:edit.host, data,
+        projects:data.projects.filter(p => p.hostId === edit.host.id), close, cancel:close})
+      else if (edit) dialog = h(HostForm, {t, host:edit.host, aliases:data.aliases, saved:done, cancel:close})
+      return h('div', {className:'nx-col nx-hosts'},
+        h('div', {className:'nx-row nx-host-intro'}, h('span', {className:'nx-grow nx-muted'}, t('useSSH')),
+          button(t('newHost'), () => editing({action:'add'}), 'nx-primary', false, {icon:icon('M12 5v14M5 12h14')})),
+        data.hosts.map(host => h(HostCard, {key:host.id, t, host, editing, expanded:host.target === target,
+          removeDisabled:data.sessions.some(s=>s.busy && data.projects.some(p=>p.id===s.projectId && p.hostId===host.id)),
+          toggle:() => choose(target === host.target ? null : host.target)})),
+        dialog)
+    }
+    function machine(platform) {
+      const path = platform === 'linux' ? 'M3 3h18v5H3z M3 10h18v5H3z M3 17h18v5H3z M6 5.5h5m-5 7h5m-5 7h5 M18 5.5h.1M18 12.5h.1M18 19.5h.1'
+        : platform === 'darwin' ? 'M2 12l6-5h14v7l-6 4H2z M2 12h14l6-5 M16 12v6 M5 15h3m4 0h.1'
+        : 'M2 4h15v13H2z M19 4h3v15h-3 M5 8l2 2-2 2m4 0h4 M9 17v3m-5 0h10'
+      return h('span', {className:'nx-machine'}, icon(path))
+    }
+    const assistantIcons = {
+      codex:'M7 3h10l5 9-5 9H7l-5-9z M7 9l3 3-3 3m5 0h4',
+      claude:'M12 2v20M2 12h20M5 5l14 14M5 19L19 5M8 3l8 18M3 16l18-8M3 8l18 8M8 21l8-18',
+      agy:'M2 20L10 5q2-4 4 0l8 15-10-5z',
+    }
+    function HostCard({ t, host, editing, expanded, toggle, removeDisabled }) {
+      const [menu, show] = useState(false)
+      const trigger = useRef(null)
+      const {busy, start, feedback, error, stop} = useProbe(t)
+      const {platform, shell, version} = host.environment ?? {}
+      const system = {windows:'Windows', darwin:'macOS', linux:'Linux', posix:'POSIX'}[platform]
+      const summary = [host.target, system, [shell,version].filter(Boolean).join(' ')].filter(Boolean).join(' · ')
+      const failed = !!host.connection && host.connection !== 'ready'
+      const stage = ['environment','powershell'].includes(host.connection) ? 'environment' : host.connection === 'path' ? 'path' : 'ssh'
+      const failureLabel = {ssh:'failedCheck', environment:'runtimeFailed', path:'homeFailed'}[stage]
+      const label = t(failed ? failureLabel : host.connection ? 'verified' : 'unchecked')
+      return h('article', {className:'nx-host'},
+        h('div', {className:'nx-host-head'},
+          h(UI.Button, {className:'nx-host-toggle', 'aria-label':host.name, 'aria-expanded':expanded, onClick:toggle},
+            machine(platform), h('span', {className:'nx-grow'}, h('strong', null, host.name),
+              h('span', {className:'nx-host-summary'}, summary)),
+            icon(expanded ? 'M6 9l6 6 6-6' : 'M9 6l6 6-6 6')),
+          h('div', {className:'nx-host-status'}, h(UI.StatusIndicator, {state:failed ? 'warning' : host.connection ? 'done' : 'idle', label})),
+          h(UI.Popover, {open:menu, onOpen:() => show(true), onClose:() => show(false),
+            trigger:{ref:trigger, size:'sm', 'aria-label':`${t('manageHost')} ${host.name}`, disabled:busy, icon:icon('M4 12h1m6 0h1m6 0h1')},
+            items:[{id:'edit', label:t('editHost')}, {id:'remove', label:t('removeHost'), disabled:removeDisabled}],
+            onSelect:action => { show(false); trigger.current?.focus(); editing({action, host}) }})),
+        expanded && h('div', {className:'nx-host-detail'},
+          !failed && h('div', {className:'nx-host-assistants'},
+            h('span', {className:'nx-muted'}, t('assistantsTitle')),
+            Object.entries(host.assistants).map(([assistant, info]) => h('div', {className:'nx-host-assistant',key:assistant},
+              icon(assistantIcons[assistant]), h(UI.SettingsRow, {label:names[assistant], description:info.version},
+                h(UI.StatusIndicator, {state:info.status === 'ready' ? 'done' : 'warning',
+                  label:t(info.status === 'protocol' ? 'err_protocol' : info.status)}),
+                button(t('retest'), () => start('testHost', {id:host.id, assistant}),
+                  '', busy, {size:'sm', 'aria-label':`${t('retest')} ${names[assistant]}`}))))),
+          failed && !busy && !error && probeError(t, {code:host.connection,stage}),
+          feedback,
+          h('div', {className:'nx-row nx-host-foot'},
+            h('span', {className:'nx-row nx-grow nx-muted'}, icon('M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2'),
+              host.checkedAt ? `${t('lastChecked')} · ${new Date(host.checkedAt).toLocaleString()}` : t('noCheckTime')),
+            busy ? button(t('cancel'), () => stop()) : button(t('testConnection'), () => start('testHost', {id:host.id, connectionOnly:true}), '', false,
+              {icon:icon('M20 10a8 8 0 1 0 0 5M20 4v6h-6')}),
+            supported() && !failed && button(t('openDirectory'), () => editing({action:'directory', host}), 'nx-open-directory', busy,
+              {icon:icon('M3 5h7l2 3h9v12H3z')}))))
     }
     function status(t,error) {
       return error ? h('div',{role:'alert'},t('disconnected'),button(t('refresh'),index.refresh)) : t('loading')
     }
-    function Settings({t}) {
+    function Settings({t, close, useSessions}) {
       const {data,error}=index.use()
-      return h('section',{className:'nx nx-settings'},h('style',null,css),h('h2',null,t('connections')),
-        h('div',{className:'nx-muted'},t('hint')), !supported() && h('div',{role:'status'},t('upgrade')),
-        data && !error ? h(Manager,{data,t}) : status(t,error))
+      useEffect(()=>{ if (index.read().data) index.refresh() },[])
+      const from = useSessions(list => Object.values(list.byId).find(s => s.retainedBy.mainView)?.id)
+      const enter = id => { close(); openRemote(id, from) }
+      return h('section',{className:'nx nx-settings'},h('style',null,css),h(UI.SettingsLayout,{title:t('connections')},
+        !supported() && h('div',{role:'status'},t('upgrade')),
+        data && h(Manager,{data,t,enter}), (!data || error) && status(t,error)))
     }
     function Sidebar({ t, busy }) {
       const { data, error } = index.use()
@@ -432,10 +684,14 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       return h('div', { className:'nx' }, h('style',null,css),
         button(icon('M3 4h18v12H3z M7 20h10 M12 16v4 M7 8l2 2-2 2 M12 12h4'),()=>{show(true);index.refresh()},'',busy,
           {'aria-label':t('projects'),title:t('projects'),'aria-haspopup':'dialog',style:{minHeight:28,width:28,padding:0}}),
-        open && (project && !error ? h(Project,{t,project,data,close}) : h(Dialog,{t,title:t('projects'),close},
-          !data || error ? status(t,error) : !data.projects.length ? t('empty') : data.projects.map(p=>
-            button(h('span',{className:'nx-path'},projectName(data,p),h('div',{className:'nx-muted'},p.path)),()=>show(p.id),'nx-nav',false,
-              {key:p.id,'aria-label':projectName(data,p),title:p.path})),button(t('manage'),()=>{close();manage()}))))
+        open && (project && !error ? h(Project,{t,project,data,close}) : h(Dialog,{t,title:t('projects'),close,wide:true,
+          actions:[button(t('manage'),()=>{close();manage()},'',false,{key:'manage'}),button(t('close'),close,'',false,{key:'close'})]},
+          !data || error ? status(t,error) : !data.projects.length ? h(UI.EmptyState,{title:t('empty')}) : data.hosts.map(host=>{
+            const projects=data.projects.filter(p=>p.hostId===host.id)
+            return !!projects.length && h('section',{key:host.id},h(UI.ListRow,{icon:icon(terminal),label:host.name,description:host.target}),
+              projects.map(p=>button(h('span',{className:'nx-path'},p.name,h('span',{className:'nx-muted'},p.path)),()=>show(p.id),'nx-nav',false,
+                {key:p.id,'aria-label':projectName(data,p),title:p.path})))
+          }))))
     }
     function Environment({ t, id, project, host, draft, locked }) {
       const {data,error}=index.use()
@@ -448,19 +704,24 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         if (from) ctx.uiWorkspace.openSession(from)
         else if (host) ctx.uiWorkspace.startSession(undefined,{clearPreviousDraft:false})
       }
-      const title=host?.name ?? t('local')
-      const trigger=(text,action,symbol,label)=>button(h('span',{className:'nx-row'},symbol,h('span',{className:'nx-clip'},text),'⌄'),action,'nx-chip',locked,
-        {title:label,'aria-label':label,'aria-haspopup':'dialog'})
+      const options=[{value:'local',label:t('local'),description:t('localHint'),icon:icon('M3 4h18v12H3z M7 20h10 M12 16v4')},
+        ...(data?.hosts ?? []).map(item=>({value:item.id,label:item.name,icon:icon(terminal),disabled:!!error,
+          description:`${item.target} · ${connection(t,item)}`})),
+        {value:'settings',label:t('manage'),icon:icon('M4 7h4m4 0h8 M4 17h8m4 0h4 M8 5h4v4H8z M12 15h4v4h-4z')}]
+      function pick(value) {
+        if (locked) return
+        if (value==='local') { if(host) local(); return }
+        if (value==='settings') return manage()
+        show(value)
+      }
       return h('div',{className:host?'nx nx-row nx-switch':'nx nx-env'},!host && h('style',null,css),
-        trigger(title,()=>{show(true);index.refresh()},icon('M3 4h18v12H3z M7 20h10 M12 16v4'),title),
-        host && trigger(project.name,()=>show(host.id),icon('M3 5h7l2 3h9v12H3z'),project.path),
-        open && (target && !error ? h(Directory,{key:target.id,t,host:target,data,close,
-          initial:target.id===host?.id ? project.path : null,enter:next=>{close();openRemote(next,id,draft)}}) :
-          h(Dialog,{t,title:t('environment'),close},button(t('local'),local,'nx-nav',false,{'aria-current':!host || undefined}),
-            !data || error ? status(t,error) : data.hosts.map(item=>button(h('div',{className:'nx-path'},item.name,
-              h('div',{className:'nx-muted'},item.target,' · ', connection(t, item))),
-              ()=>show(item.id),'nx-nav',false,{key:item.id,'aria-label':item.name,'aria-current':host?.id===item.id || undefined})),
-            button(t('manage'),()=>{close();manage()},'nx-nav'))))
+        h(UI.ContextPicker,{label:t('environment'),value:host?.id ?? 'local',options,onChange:pick,disabled:locked}),
+        h('span',{'aria-hidden':true,className:'nx-muted'},'/'),
+        host && button(project.name,()=>pick(host.id),'nx-chip',locked,
+          {icon:icon(folder),size:'sm',title:project.path,'aria-label':project.path,'aria-haspopup':'dialog'}),
+        error && button(t('refresh'),index.refresh),
+        target && !error && h(Directory,{key:target.id,t,host:target,data,close,
+          initial:target.id===host?.id ? project.path : null,enter:next=>{close();openRemote(next,id,draft)}}))
     }
     function Workspace({t,useSessions,renderFactorySlot,open,anchorRef,selectedId,onPick,onClose}) {
       const id=useSessions(list=>Object.values(list.byId).find(s=>s.retainedBy.mainView)?.id)
@@ -468,7 +729,7 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         h('span',{role:'status',style:{order:-1}},t('upgrade')),
         renderFactorySlot('workspace.picker',{open,anchorRef,selectedId,onPick,onClose}))
     }
-    function useCatalogs(project, host, lastRejection) {
+    function useCatalogs(store, project, host, lastRejection) {
       // Activity preserves hook state but disconnects subscriptions. Each composer owns one
       // subscription; disconnecting it revokes both the visible options and in-flight callbacks.
       const [source] = useState(() => {
@@ -479,13 +740,18 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         }
         function load(key, projectId) {
           const batch = {}
-          state = { key, batch, groups: {} }
+          // Keep only the suggested IDs with the session draft, never the validation result.
+          if (key && key !== store.candidate?.key) store.candidate = { key }
+          state = { key, batch, groups: {}, suggested: key ? store.candidate.suggested : undefined }
           notify?.()
           if (!key) return
           for (const assistant of Object.keys(names)) {
             const update = result => {
               if (batch !== state.batch) return
-              state = { key, batch, groups: { ...state.groups, [assistant]: result } }
+              if (key !== store.candidate.key) return
+              if (result.models) store.candidate.suggested ??= { assistant, model: result.models[0]?.id }
+              const { suggested } = store.candidate
+              state = { key, batch, suggested, groups: { ...state.groups, [assistant]: result } }
               notify?.()
             }
             request('catalog', { projectId, assistant }).then(
@@ -500,7 +766,8 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       useEffect(() => source.load(key, project?.id), [key])
       const fresh = () => !!key && key === result.key && result.batch === source.read().batch
       const refresh = () => { if (fresh()) source.load(key, project.id) }
-      return { groups: key && key === result.key ? result.groups : {}, refresh, fresh }
+      return { groups: key && key === result.key ? result.groups : {},
+        suggested:key && key === result.key ? result.suggested : undefined, refresh, fresh }
     }
     function validChoice(groups, { assistant, model, effort }) {
       const catalog = groups[assistant]
@@ -511,28 +778,47 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         (catalog.manual === true && typeof model === 'string' && /^[a-zA-Z0-9][\w.:/@+-]{0,199}$/.test(model)))
     }
     function catalogError(t, error) {
+      if (error.code === 'timeout') return error.stage === 'ssh' ? probeReason(t, error.code) : t('assistantTimeout')
       return error.code === 'unknown' ? t('catalogFailed') : diagnostic(t, error.code, t('catalogFailed'))
     }
-    function Picker({ t, session, store, close, target, locked, groups, refresh, fresh, current, host }) {
-      const [edit, choose] = useState(null)
-      const [confirm, ask] = useState(false)
+    function Picker({ open, onOpen, label, close, t, session, store, target, locked, groups, refresh, fresh, current, host }) {
+      const anchor = useRef(null)
+      const restore = useRef(false)
+      const generation = useRef(0)
+      const revision = generation.current
+      const [attempt, setAttempt] = useState(null)
       const { busy, run, feedback } = useAction(t)
       const { id } = session
-      const selected = edit ?? current
-      const { assistant, model, effort } = selected
-      const efforts = groups[assistant]?.models?.find(m => m.id === model)?.efforts ?? []
-      const valid = validChoice(groups, selected)
-      const disabled = locked || busy || !valid
-      const apply = () => run(async live => {
-        if (disabled || !fresh() || store.read().data?.session !== session || store.read().error || index.read().error) return
-        if (!confirm && session.hasHistory && assistant !== session.assistant) return ask(true)
+      useEffect(() => {
+        if (!open && !busy && restore.current) {
+          restore.current = false
+          anchor.current?.focus({ preventScroll: true })
+        }
+      }, [open, busy])
+      const dismiss = () => {
+        if (busy) return
+        generation.current++
+        close()
+      }
+      const apply = (selected, confirm = false) => run(async live => {
+        if (revision !== generation.current || locked || !validChoice(groups, selected) || !fresh() ||
+          store.read().data?.session !== session || store.read().error || index.read().error) return
+        const { assistant, model, effort } = selected
+        const ask = () => {
+          generation.current++
+          anchor.current?.focus({ preventScroll: true })
+          setAttempt({ selected, confirm: true })
+        }
+        if (!confirm && session.hasHistory && assistant !== session.assistant) return ask()
+        setAttempt({ selected, confirm })
         let next
         try {
           next = await request('select', { id, assistant, model, effort, confirm })
         } catch (e) {
-          if (e.code === 'confirm') return ask(true)
+          if (!live() || !fresh()) return
+          if (e.code === 'confirm') return ask()
           if (e.code === 'rejected' || e.code === 'stale') {
-            ask(false)
+            setAttempt({ selected, confirm: false })
             refresh()
           }
           throw e
@@ -540,37 +826,76 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         await store.refresh()
         index.refresh()
         if (!live() || !fresh()) return
+        generation.current++
+        restore.current = next.id === id
         close()
         if (next.id !== id) openRemote(next.id,id,drafts.get(id))
       })
-      const heading = h('div', { className: 'nx-catalog-target' }, target)
-      if (confirm) return h(Dialog, { t, title: t('start'), close, locked:busy }, heading, selection(t, selected),
-        h('div', { role: 'status' }, t('confirm')), feedback,
-        h('div', { className: 'nx-row nx-end' }, button(t('cancel'), close, '', busy), button(t('start'), apply, 'nx-primary', disabled)))
-      return h(Dialog, { t, title: t('choose'), close, locked:busy }, heading,
-        h('div', { className: 'nx-catalogs' }, Object.entries(names).map(([key, name]) => {
-          const group = groups[key]
-          return h('section', { key, 'aria-label': name }, h('strong', null, name),
-            !group ? h('progress', { 'aria-label': t('loading') }) : group.error
-              ? h('div', { className: 'nx-muted' }, host.assistants[key]?.status === 'missing' && group.error.code === 'unknown'
-                ? t('missing') : catalogError(t, group.error))
-              : (group.models.length ? group.models : [{}]).map(m => {
-                const checked = valid && assistant === key && model === m.id
-                const title = m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id ?? t('default')
-                return button([h('span', { className: 'nx-grow', key: 'title' }, title), checked && '✓'],
-                  () => { if (!checked) choose({ assistant: key, model: m.id }) }, 'nx-nav', busy || locked,
-                  { key: m.id ?? '', 'aria-pressed': checked, 'aria-label': `${name} · ${m.id ?? t('default')}` })
-              }),
-            group?.models?.length === 0 && group.manual === true && field(t('manual'), assistant === key ? model ?? '' : '',
-              value => choose({ assistant: key, model: value }), { disabled: busy || locked, maxLength: 200 }))
-        })),
-        !!efforts.length && field(t('effort'), valid ? effort ?? '' : '-', value => choose({ assistant, model, effort: value || undefined }),
-          { disabled: busy || locked }, [...(valid ? [] : [['-', t('invalidChoice'), true]]), ['', t('modelEffort')], ...efforts.map(value => [value, value])]),
-        assistant && groups[assistant] && !valid && h('div', { role: 'alert' }, t(edit && groups[assistant].manual ? 'invalidId' : 'invalidChoice')),
+      const confirm = open && attempt?.confirm
+      return h('span', { className: 'nx-picker-anchor' },
+        h(UI.Popover, { open: open && !confirm, onOpen: () => { setAttempt(null); onOpen() }, onClose: dismiss,
+          side: 'top', align: 'end', trigger: { ref: anchor, size: 'sm', className: 'nx-model', disabled: locked || busy,
+            title: label, 'aria-label': label, children: h('span', { className: 'nx-clip' }, label) } },
+          open && !confirm && h(ModelChoices, { t, target, locked, groups, refresh, current, host, busy, apply, anchor,
+            initial: attempt?.selected, feedback: attempt && feedback, close: dismiss })),
+        confirm && h(Dialog, { t, title: t('start'), close: dismiss, locked: busy,
+          actions: [button(t('cancel'), dismiss, '', busy, { key: 'cancel' }),
+            button(t('start'), () => apply(attempt.selected, true), 'nx-primary', locked || busy || !validChoice(groups, attempt.selected), { key: 'start' })] },
+          h('div', { className: 'nx-catalog-target' }, target), selection(t, attempt.selected),
+          h('div', { role: 'status' }, t('confirm')), feedback))
+    }
+    function ModelChoices({ t, target, locked, groups, refresh, current, host, busy, apply, anchor, initial, feedback, close }) {
+      const [edit, choose] = useState(initial)
+      const selected = edit ?? current
+      const { assistant = 'codex', model, effort } = selected
+      const group = groups[assistant]
+      const efforts = group?.models?.find(m => m.id === model)?.efforts ?? []
+      const valid = validChoice(groups, selected)
+      const disabled = locked || busy
+      const agents = {
+        codex: ['Codex', 'M6 3h12l4 9-4 9H6l-4-9z M8 9l3 3-3 3 M13 15h3'],
+        claude: ['Claude', 'M12 2v20 M2 12h20 M5 5l14 14 M5 19L19 5 M8 3l8 18 M3 8l18 8 M3 16l18-8 M8 21l8-18'],
+        agy: ['Antigravity', 'M2 19L10 5q2-3 4 0l8 14-10-5z'],
+      }
+      const manual = group?.models?.length === 0 && group.manual === true
+      return h('div', { className: 'nx nx-picker', role: 'group', 'aria-label': t('pickerTitle'),
+        // Keep native tab traversal and editing keys. Menu owns Escape and button navigation.
+        onKeyDown: event => {
+          if (event.key === 'Tab' || (event.target.tagName === 'INPUT' && event.key !== 'Escape')) event.stopPropagation()
+        },
+        onBlur: event => {
+          if (event.relatedTarget?.nodeType && event.relatedTarget !== anchor.current && !event.currentTarget.contains(event.relatedTarget)) close()
+        },
+      },
+        h('div', { className: 'nx-row' }, h('strong', { className: 'nx-grow' }, t('pickerTitle')),
+          button(icon('M20 4v6h-6 M20 10a8 8 0 1 0-1 7'), refresh, '', disabled, { title: t('refresh'), 'aria-label': t('refresh') })),
+        h('div', { className: 'nx-catalog-target', dir: 'auto', title: target }, target),
+        h('div', { className: 'nx-agents', role: 'group', 'aria-label': t('assistant') }, Object.entries(agents).map(([key, [text, path]]) =>
+          button(h('span', null, icon(path), text), () => {
+            if (key !== assistant) choose(key === current.assistant ? null : { assistant: key, model: groups[key]?.models?.[0]?.id })
+          }, '', disabled, { key, title: names[key], 'aria-label': names[key], 'aria-pressed': key === assistant }))),
+        h('div', { className: 'nx-models', key: assistant },
+          !group ? h('div', { role: 'status' }, t('loading')) : group.error
+            ? h('div', { role: 'status' }, host?.assistants[assistant]?.status === 'missing' && group.error.code === 'unknown'
+              ? t('missing') : catalogError(t, group.error))
+            : (group.models.length ? group.models : [{}]).map(m => {
+              const checked = valid && model === m.id
+              const title = `${names[assistant]} · ${m.id ?? t('default')}`
+              return button(h(UI.ListRow, { label: m.name || m.id || t('default') }, checked && icon('M5 12l4 4L19 6')),
+                () => { if (!checked) choose({ assistant, model: m.id }) }, 'nx-nav', disabled,
+                { key: m.id ?? '', title, 'aria-pressed': checked, 'aria-label': title })
+            }),
+          manual && field(t('manual'), model ?? '', value => choose({ assistant, model: value }), { disabled, maxLength: 200 })),
+        !!efforts.length && h('div', { className: 'nx-effort', role: 'group', 'aria-label': t('effort') }, t('effort'),
+          h('div', null, [undefined, ...efforts].map(value => {
+            const key = value === undefined ? 'effortDefault' : `effort_${value}`
+            return button(Object.hasOwn(labels, key) ? t(key) : value, () => choose({ assistant, model, effort: value }), '', disabled,
+              { key, 'aria-pressed': valid && effort === value })
+          }))),
+        group?.models && !valid && !feedback && h('div', { role: 'alert' }, t(edit && manual ? 'invalidId' : 'invalidChoice')),
         feedback, h('div', { className: 'nx-row' },
-          button(t('refresh'), refresh, '', busy),
-          Object.values(groups).some(g => g.error) && button(t('catalogSettings'), () => { close(); manage() }, '', busy),
-          h('span', { className: 'nx-grow' }), button(t('cancel'), close, '', busy), button(t('apply'), apply, 'nx-primary', disabled)))
+          button(t('pickerSettings'), () => { close(); manage() }, '', busy), h('span', { className: 'nx-grow' }),
+          button(t('apply'), () => apply(selected), 'nx-primary', disabled || !valid)))
     }
     function Composer({ sessionId, part, t }) {
       if (part === 'workspace') return null
@@ -598,15 +923,15 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       const host = registry.data?.hosts.find(item => item.id === project?.hostId)
       // A driver may reject a turn after send acknowledged it, even while the user edits the next draft.
       const lastRejection = data?.turns.findLast(turn => turn.status === 'failed' && turn.events.some(e => e.code === 'rejected'))
-      const { groups, refresh, fresh } = useCatalogs(project, host, lastRejection?.id)
+      const { groups, suggested, refresh, fresh } = useCatalogs(store, project, data?.session.readOnly ? undefined : host, lastRejection?.id)
       // A turn ID acknowledges receipt, not success. Follow just this submission across remounts.
       useEffect(() => {
         const sent = store.submitted
         if (!sent) return
         const turn = data?.turns.find(item => item.id === sent.turnId)
-        if (!offline && (!turn || turn.status === 'running')) return
+        if (offline || !turn || turn.status === 'running') return
         delete store.submitted
-        if (!drafts.has(id) && (offline || turn.status === 'failed' || turn.status === 'unknown')) write(sent.text)
+        if (!drafts.has(id) && turn.status === 'failed') write(sent.text)
       }, [data, offline])
       if (offline && (!data || !registry.data)) return h('div', { className: 'nx', role: 'alert' }, t('disconnected'), button(t('refresh'), retry))
       if (!data || !registry.data) return h('div', { role: 'status' }, t('loading'))
@@ -614,8 +939,7 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
       const target = host ? `${host.name} · ${project.path}` : t('detached')
       // Groups arrive independently. A later, slower result must not displace the visible choice.
       const first = Object.keys(groups).find(key => groups[key].models)
-      const current = session.assistant || session.hasHistory ? session : host?.lastChoice ?? project?.lastChoice ?? attempt ??
-        { assistant: first, model: groups[first]?.models[0]?.id }
+      const current = session.assistant || session.hasHistory ? session : host?.lastChoice ?? project?.lastChoice ?? attempt ?? suggested ?? {}
       const valid = validChoice(groups, current)
       const label = !current.assistant ? t('choose') : valid || current.model ? selection(t, current) : `${names[current.assistant]} · ${t('pick')}`
       const active = turns.at(-1)?.status === 'running' ? turns.at(-1) : null
@@ -653,7 +977,7 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         }
       }, true)
       const answer = (approvalId, allow) => submit(() => request('answer', { id, turnId: active.id, approvalId, allow }))
-      const waiting = active && stopping === active.id
+      const waiting = active && (active.stopping || stopping === active.id)
       const stop = () => submit(async () => {
         wait(active.id)
         try { await request('stop', { id, turnId: active.id }) }
@@ -664,13 +988,20 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         const next = await request('create', { projectId: project.id, deferChoice: true })
         if (live()) ctx.uiWorkspace.openSession(next.id)
       })
-      return h('section', { className: 'nx nx-composer' }, h('style', null, css),
-        host && !session.hasHistory && !session.readOnly && h(Environment,{t,id,host,project,draft,locked}),
-        h('div', { className: 'nx-target nx-muted', dir:'auto' }, target), feedback,
+      const context = !session.hasHistory && !session.readOnly && host
+        ? h(Environment,{t,id,host,project,draft,locked}) : null
+      const modelPicker = h(Picker,{open:picker,onOpen:()=>show(true),label,t,store,groups,refresh,fresh,current,session,target,host,locked,close:()=>show(false)})
+      const location = h('div', { className:'nx-target nx-muted',dir:'auto',title:target },icon(terminal),
+        h('span',{className:'nx-path'},target, host && host.name!==host.target && ` · ${host.target}`))
+      const sendControl = active ? button(icon('M5 5h14v14H5z'), stop, 'nx-send nx-primary', busy || waiting || !!offline || uncertain,
+        { title: t('stop'), 'aria-label': t('stop') }) : button(icon('M12 20V4 M4 12l8-8 8 8'), send, 'nx-send nx-primary', disabled,
+        { title:t('send'),'aria-label':t('send') })
+      return h('section', { className: 'nx nx-composer' }, h('style', null, css), feedback,
         (offline || uncertain) && h('div', { role: 'alert' }, t('disconnected'), uncertain && t('err_unknown'), button(t('refresh'), retry, '', busy)),
         session.readOnly && h('div', { role: 'status' }, `${t('readOnly')} · ${diagnostic(t, session.readOnlyCode, session.readOnly)}`,
           host && !offline && !uncertain && h('div', { className: 'nx-row' },
-            button(t('resume'), resume, '', busy || session.busy), button(t('newSession'), create, '', busy))),
+            session.readOnlyCode !== 'history' && button(t('resume'), resume, '', busy || session.busy),
+            button(t('newSession'), create, '', busy))),
         !locked && !picker && !valid && (pending ? h('progress', { 'aria-label': t('loading') }) :
           h('div', { className: 'nx-row', role: 'alert' }, first ? t('invalidChoice') : t('unavailable'),
             groups[current.assistant]?.error && catalogError(t, groups[current.assistant].error), button(t('refresh'), refresh))),
@@ -681,20 +1012,17 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
             h('pre', { dir: 'ltr' }, item.text), h('div', { className: 'nx-row nx-end' },
               button(t('deny'), () => answer(item.id, false), '', busy),
               button(t('allow'), () => answer(item.id, true), 'nx-primary', busy))))),
-        h('div', { 'data-composer-card':'', 'data-composer-session':id }, h('div', { className:'nx-card' },
-          h('textarea', { 'aria-label': t('message'), placeholder: t('placeholder'), value: draft, rows: 2, maxLength: 100000,
+        h('div',session.hasHistory ? null : {'data-composer-card':'','data-composer-session':id},
+          h(UI.ComposerLayout,{context,tools:location,send:sendControl,model:session.hasHistory ? null : modelPicker},
+          h('textarea', { 'aria-label': t('message'), placeholder: t('placeholder'), value:draft, rows:session.hasHistory ? 1 : 2,
+            className:session.hasHistory ? 'nx-chat-input' : 'nx-new-input',maxLength:100000,
+            readOnly:!!session.readOnly || uncertain || !host,
             onChange: e => write(e.target.value), onKeyDown: e => {
               if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
               e.preventDefault()
               if (!disabled) send()
-            } }),
-          h('div', { className: 'nx-row nx-end' },
-          button(h('span', { className: 'nx-clip' }, label), () => show(true), 'nx-model', locked,
-            { title: label, 'aria-label': label, 'aria-haspopup': 'dialog' }),
-          active ? button(icon('M5 5h14v14H5z'), stop, 'nx-send', busy || waiting || !!offline || uncertain,
-            { title: t('stop'), 'aria-label': t('stop') })
-            : button(icon('M12 20V4 M4 12l8-8 8 8'), send, 'nx-send', disabled, { title: t('send'), 'aria-label': t('send') })))),
-        picker && host && h(Picker, { t, store, groups, refresh, fresh, current, session, target, host, locked, close: () => show(false) }))
+            } }))),
+        session.hasHistory && h('div',{className:'nx-chat-controls'},modelPicker))
     }
     // In 0.4.0-rc.1 a transcript containing only generic command nodes stays in the
     // empty hero layout. Project the human input separately, like the native /goal.
@@ -726,6 +1054,7 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
         (error || data) && button(t('refresh'), store.refresh))
       const events = []
       for (const event of turn.events) {
+        if (event.code === 'unknown' && data.session.readOnlyCode === 'unknown' && turn === data.turns.at(-1)) continue
         if (event.type === 'text' && events.at(-1)?.type === 'text') events.at(-1).text += event.text
         else events.push({ ...event })
       }
@@ -742,7 +1071,9 @@ window.__ModuleLoader__.load({ id: 'dsh-nexus', factory(require) {
     function slot(name, options, component) {
       ctx.slots.inject(name, () => ctx.slots.register({ name, locale: ns, ...options }, component))
     }
-    slot('settings.section', { id:ns, order:30, label:()=>ctx.locale.bind(ns)('connections') },Settings)
+    const sectionLabel = () => `${ctx.locale.bind(ns)('connections')} · SSH`
+    slot('settings.section', { id:ns, order:30, label:sectionLabel },Settings)
+    slot('settings.section.icon', { id:ns, label:sectionLabel },({size})=>icon(terminal,size))
     slot('sidebar.workspaces.header.action', {id:ns},Sidebar)
     slot('conversation.hero.workspace', {priority:-10},Workspace)
     slot(controls, {

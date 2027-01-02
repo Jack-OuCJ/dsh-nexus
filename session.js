@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto'
 
 const fail = (code, message) => { throw Object.assign(new Error(message), {code}) }
 const unknown = '执行结果未知，未重发请求。请核对远端状态或新建会话。'
+function unverified(s) {
+  if (!s.turns.length || s.readOnly) return
+  s.readOnly = '无法核对原生会话，保留只读记录。请重试或新建会话。'
+  s.readOnlyCode = 'unverified'
+}
 const choice = ({assistant, model, effort}) => ({assistant, model, effort})
 const same = (a,b) => a.assistant === b.assistant && a.model === b.model && a.effort === b.effort
 const key = s => JSON.stringify([s.hostId,s.assistant,s.nativeId])
@@ -17,9 +22,13 @@ export class Nexus {
     Object.assign(this, {data, registry, ssh, drivers, save, create, anchor})
     for (const s of data.sessions) {
       this.#choiceOrder = Math.max(this.#choiceOrder,s.pendingChoice?.order ?? 0,s.acceptedOrder ?? 0,s.beforeFirst?.order ?? 0)
-      for (const t of s.turns) if (t.status === 'running') {
+      if (s.turns.length && ![s.nativeId,s.executable].every(id=>typeof id === 'string' && id.trim())) {
+        s.readOnly = '原生会话绑定不完整，仅保留历史。'
+        s.readOnlyCode = 'history'
+      }
+      for (const t of s.turns) if (t.status === 'running' || t.status === 'unknown') {
         t.status = 'unknown'
-        s.readOnly = unknown
+        s.readOnly ||= unknown
       }
     }
   }
@@ -68,12 +77,14 @@ export class Nexus {
     const live = this.active.get(id)
     if (op === 'session') {
       return { session:this.summary(s), turns:s.turns.map(({nativeTurnId,nonce,...t})=>({ ...t,
+        ...(live?.turn?.id === t.id && live.stopping && {stopping:true}),
         approvals: live?.turn?.id === t.id ? [...live.approvals].map(([id,{text}])=>({id,text})) : [],
       })) }
     }
     if (op === 'stop' || op === 'answer') return this.control(live,input)
     if (live) fail('busy','本轮正在执行，不能改变目标。')
-    if (s.readOnly && op !== 'resume') fail('readonly',s.readOnly)
+    // A registry archive remains final even when the executable path changes back.
+    if (s.readOnly && (op !== 'resume' || this.summary(s).readOnlyCode === 'history')) fail('readonly',s.readOnly)
     const work = {controller:new AbortController(), approvals:new Map()}
     this.active.set(id,work)
     try {
@@ -177,6 +188,7 @@ export class Nexus {
   }
 
   async start(s,work,inspect) {
+    if (inspect && !inspect.nativeTurnId) fail('unknown',unknown)
     const {host,project} = await this.registry.verify(s.projectId)
     const executable = host.paths[s.assistant] ?? s.assistant
     if (host.id !== s.hostId || project.path !== s.path || (s.executable && s.executable !== executable)) {
@@ -189,19 +201,25 @@ export class Nexus {
       open:args=>{ signal.throwIfAborted(); return this.ssh.open(host,s.path,s.assistant,args) },
       cwd:s.path,signal,emit:event=>this.record(s,work,event),
     })
+    // dispose() may already have released the work during the handshake.
+    if (signal.aborted) {
+      driver.close()
+      signal.throwIfAborted()
+    }
     if (inspect) {
-      if (!driver.inspect || !inspect.nativeTurnId) fail('unknown',unknown)
+      if (!driver.inspect) fail('unknown',unknown)
       const status = await driver.inspect(s.nativeId,inspect.nativeTurnId)
       signal.throwIfAborted()
       if (!['completed','stopped','failed'].includes(status)) fail('unknown',unknown)
       return {status}
     }
-    const effort = s.effort ?? work.defaultEffort
-    const actual = await driver.start({nativeId:s.nativeId,model:s.model,effort})
+    // Applying a choice can mutate the remote session. Only send may do that.
+    const {model,effort} = work.selection ?? {}
+    const actual = await driver.start({nativeId:s.nativeId,...work.selection})
     signal.throwIfAborted()
     if (!actual.nativeId || typeof actual.nativeId !== 'string' || (s.nativeId && actual.nativeId !== s.nativeId)) fail('history','无法核对原生会话')
     if (this.data.sessions.some(other=>other !== s && key(other) === key({...s,nativeId:actual.nativeId}))) fail('busy','原生会话已被占用')
-    if ((s.model && actual.model && actual.model !== s.model) || (effort && actual.effort && actual.effort !== effort)) {
+    if ((model && actual.model && actual.model !== model) || (effort && actual.effort && actual.effort !== effort)) {
       fail('rejected','远端拒绝所选模型或档位')
     }
     return {...actual,executable}
@@ -213,15 +231,17 @@ export class Nexus {
     if (typeof text !== 'string' || !text.trim() || text.length > 100000 || typeof nonce !== 'string' || !/^[a-f0-9-]{36}$/i.test(nonce)) fail('invalid','消息或请求标识无效')
     if (s.turns.some(t=>t.nonce === nonce)) fail('duplicate','此请求已提交')
     const selected = choice(s)
-    let actual
+    let actual, restoring = false
     try {
       const resetEffort = s.assistant === 'agy' && s.nativeId && !s.effort && s.accepted?.effort && s.accepted.model === s.model
-      work.defaultEffort = (await this.validate(s.projectId,selected,resetEffort)).defaultEffort
+      const {defaultEffort} = await this.validate(s.projectId,selected,resetEffort)
+      work.selection = {model:selected.model,effort:selected.effort ?? defaultEffort}
+      restoring = !!s.nativeId
       actual = await this.start(s,work)
     } catch (e) {
       work.controller.signal.throwIfAborted()
       this.rollbackChoice(s)
-      if (s.nativeId && ['history','identity','unsupported'].includes(e.code)) s.readOnly = '原生会话不可恢复，保留只读记录。'
+      if (['history','identity','path'].includes(e.code) || (restoring && !['new-session','rejected'].includes(e.code))) unverified(s)
       this.save()
       throw e
     }
@@ -259,7 +279,7 @@ export class Nexus {
         onId: id=>{ if (work.running) { t.nativeTurnId = id; this.save() } },
       })
       if (!work.running) return
-      if (!['completed','stopped'].includes(result.status)) throw Error('unknown')
+      if (!['completed','stopped','failed'].includes(result.status)) throw Error('unknown')
       if (result.model) t.model = result.model
       if (result.effort) t.effort = result.effort
       this.finish(s,t,result.status)
@@ -334,16 +354,34 @@ export class Nexus {
   }
 
   async resume(s,work) {
-    if (!s.nativeId) fail('history','没有原生会话 ID')
     const last = s.turns.at(-1)
-    if (last?.status === 'unknown') {
-      const {status} = await this.start(s,work,last)
-      this.finish(s,last,status)
-      last.events = last.events.filter(event=>event.code !== 'unknown')
-    } else await this.start(s,work)
+    const inspect = last?.status === 'unknown' ? last : undefined
+    let result
+    try {
+      if (!s.nativeId) fail('history','没有原生会话 ID')
+      result = await this.start(s,work,inspect)
+    } catch (error) {
+      work.controller.signal.throwIfAborted()
+      if (!s.readOnly && s.turns.length) {
+        unverified(s)
+        this.save()
+      }
+      throw error
+    }
+    const previous = {...s}
+    if (inspect) {
+      // Keep the old turn and its events intact until the snapshot commits.
+      const terminal = {...last,events:last.events.filter(event=>event.code !== 'unknown')}
+      s.turns = s.turns.with(-1,terminal)
+      this.finish(s,terminal,result.status)
+    }
     delete s.readOnly
     delete s.readOnlyCode
-    this.save()
+    try { this.save() } catch (error) {
+      for (const field of Object.keys(s)) if (!Object.hasOwn(previous,field)) delete s[field]
+      Object.assign(s,previous)
+      throw error
+    }
     return {}
   }
 

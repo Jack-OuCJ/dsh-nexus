@@ -310,10 +310,14 @@ test('SPEC-05: failed SSH key verification persists on retest without changing a
   const probe=()=>run('testHost',{id:host.id,assistant:'codex'})
   await assert.rejects(probe(),{code:'host-key'})
   await restart()
-  assert.deepEqual((await run('state')).hosts[0],{...host,connection:'host-key'})
+  const failed = (await run('state')).hosts[0]
+  assert.ok(failed.checkedAt >= host.checkedAt)
+  assert.deepEqual(failed,{...host,connection:'host-key',checkedAt:failed.checkedAt})
   await writeFile(remote.knownHosts,keys)
   await probe()
-  assert.deepEqual((await run('state')).hosts[0],host)
+  const restored = (await run('state')).hosts[0]
+  assert.ok(restored.checkedAt >= failed.checkedAt)
+  assert.deepEqual(restored,{...host,checkedAt:restored.checkedAt})
 })
 
 test('SPEC-03: following the same ACP model resets its prior explicit effort or rejects before prompting',async t=>{

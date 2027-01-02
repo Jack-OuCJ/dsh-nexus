@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { Registry } from '../registry.js'
 import { Nexus } from '../session.js'
 
 function setup() {
@@ -45,6 +46,124 @@ function setup() {
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
+test('A12: reverting an executable edit cannot revive archived history, even across a restart',async()=>{
+  const {run,start,send,data,calls,nexus}=setup()
+  const id=await start()
+  await send(id,'first');await settle()
+  const lost=await start()
+  await send(lost,'drop');await settle()
+  const host={id:'studio',name:'Studio',target:'studio'}
+  Object.assign(data.hosts[0],host)
+  data.hosts[1].name='Build'
+  nexus.registry=new Registry({data,save:nexus.save,drivers:{},canRemove:ids=>nexus.canRemove(ids),
+    ssh:{canonical:async()=>'/srv/api'}})
+  await run('saveHost',{...host,paths:{codex:'/new/codex'}})
+  await run('saveHost',{...host,paths:{}})
+  await assert.rejects(run('resume',{id:lost}),{code:'readonly'})
+  assert.equal((await run('session',{id:lost})).turns[0].status,'unknown')
+  // Older archives have only the human-readable reason.
+  for (const readOnlyCode of ['history',undefined]) {
+    if (!readOnlyCode) delete data.sessions[0].readOnlyCode
+    const cold=new Nexus({...nexus,data:structuredClone(data)})
+    await assert.rejects(cold.dispatch({op:'resume',id}),{code:'readonly'})
+    const {session,turns}=await cold.dispatch({op:'session',id})
+    assert.equal(session.readOnlyCode,'history')
+    assert.equal(turns[0].text,'first')
+  }
+  await assert.rejects(send(id,'again'),{code:'readonly'})
+  assert.deepEqual(calls,[undefined,undefined])
+})
+
+test('STD-3: a history check passes only native identity; only the next send applies model and effort',async()=>{
+  const {run,start,send,nexus,rows}=setup()
+  const id=await start()
+  const starts=[],prompts=[]
+  nexus.drivers.codex=async()=>({
+    start:async args=>{starts.push(args);return {nativeId:'existing',model:args.model ?? 'b'}},
+    turn:async({text})=>{prompts.push(text);return {status:'completed'}},close(){},
+  })
+  const first={id,assistant:'codex',model:'b'}
+  await run('select',first)
+  await run('send',{...first,text:'first',nonce:randomUUID()});await settle()
+  await run('select',{id,assistant:'codex',model:'a',effort:'high'})
+  await run('resume',{id})
+  assert.deepEqual(starts.slice(1),[{nativeId:'existing'}])
+  assert.deepEqual(prompts,['first'])
+  assert.equal(rows.length,1)
+  await send(id,'second');await settle()
+  assert.deepEqual(starts[2],{nativeId:'existing',model:'a',effort:'high'})
+  assert.deepEqual(prompts,['first','second'])
+})
+
+test('A11: failure to verify native history locks send until an explicit successful check',async()=>{
+  for (const op of ['resume','send']) {
+    const {run,start,send,calls,nexus}=setup()
+    const id=await start()
+    await send(id,'first');await settle()
+    const driver=nexus.drivers.codex
+    nexus.drivers.codex=async()=>({start:async()=>({nativeId:'unrelated'}),close(){}})
+    await assert.rejects(op==='resume'?run('resume',{id}):send(id,'next'),{code:'history'})
+    assert.equal((await run('session',{id})).session.readOnlyCode,'unverified')
+    nexus.drivers.codex=driver
+    await assert.rejects(send(id,'blocked'),{code:'readonly'})
+    await run('resume',{id})
+    assert.equal((await run('session',{id})).session.readOnly,undefined)
+    assert.ok(calls[1])
+    assert.deepEqual((await run('session',{id})).turns.map(t=>t.text),['first'])
+  }
+})
+
+test('A11: incomplete persisted bindings never open a replacement thread for old messages',async()=>{
+  for (const key of ['nativeId','executable']) {
+    const {start,send,data,nexus,calls}=setup()
+    const id=await start()
+    await send(id,'first');await settle()
+    delete data.sessions[0][key]
+    const cold=new Nexus({...nexus,data:structuredClone(data)})
+    const {session,turns}=await cold.dispatch({op:'session',id})
+    assert.equal(session.readOnlyCode,'history')
+    await assert.rejects(cold.dispatch({op:'resume',id}),{code:'readonly'})
+    await assert.rejects(cold.dispatch({op:'send',...session,text:'retry',nonce:randomUUID()}),{code:'readonly'})
+    assert.equal(turns[0].text,'first')
+    assert.deepEqual(calls,[undefined])
+  }
+})
+
+test('A11: a catalog outage is retryable, a timeout verifying the existing native session locks sends',async()=>{
+  const {run,start,send,nexus}=setup()
+  const id=await start()
+  await send(id,'first');await settle()
+  const catalog=nexus.registry.dispatch
+  nexus.registry.dispatch=async()=>{throw Object.assign(Error(),{code:'unknown'})}
+  await assert.rejects(send(id,'catalog unavailable'),{code:'unknown'})
+  assert.equal((await run('session',{id})).session.readOnly,undefined)
+  nexus.registry.dispatch=catalog
+  nexus.drivers.codex=async()=>({start:async()=>{throw Object.assign(Error(),{code:'timeout'})},close(){}})
+  await assert.rejects(send(id,'verify timeout'),{code:'timeout'})
+  assert.equal((await run('session',{id})).session.readOnlyCode,'unverified')
+})
+
+test('A11: reconciliation only unlocks after the verified terminal is durably recorded',async()=>{
+  const {run,start,send,nexus}=setup()
+  const id=await start()
+  let submits=0, checks=0
+  nexus.drivers.codex=async()=>({
+    start:async()=>({nativeId:'session'}),
+    turn:async({onId})=>{submits++;onId('first');throw Error('lost')},
+    inspect:async(session,turn)=>{checks++;assert.deepEqual([session,turn],['session','first']);return 'completed'},
+    close(){},
+  })
+  await send(id,'first');await settle()
+  nexus.save=()=>{throw Error('disk full')}
+  await assert.rejects(run('resume',{id}),/disk full/)
+  nexus.save=()=>{}
+  assert.equal((await run('session',{id})).turns[0].status,'unknown')
+  await assert.rejects(send(id,'next'),{code:'readonly'})
+  await run('resume',{id})
+  assert.equal((await run('session',{id})).turns[0].status,'completed')
+  assert.deepEqual([submits,checks],[1,2])
+})
+
 test('R6: reopening a legacy directory refreshes recency only when session creation succeeds',async t=>{
   t.mock.timers.enable({apis:['Date'],now:3000})
   const {run,nexus}=setup()
@@ -296,6 +415,63 @@ test('A3/A5: command anchors belong to the session; native ID resumes without re
   assert.deepEqual(turns.map(t=>t.text), ['first','second'])
   assert.equal(turns[1].events[0].text, 'initial')
   assert.equal(turns[1].status,'completed')
+})
+
+test('A11: stop revokes pending permission; disconnect before terminal stays unknown and cannot replay',async t=>{
+  const {start,send,run,nexus,answers}=setup()
+  t.after(()=>nexus.dispose())
+  const id=await start()
+  const drop=Promise.withResolvers()
+  let opens=0
+  nexus.drivers.codex=async({emit})=>{
+    opens++
+    return {
+      start:async()=>({nativeId:'one'}),
+      turn:()=>{
+        emit({type:'approval',text:'write',answer:allowed=>answers.push(allowed)})
+        return drop.promise
+      },
+      interrupt:async()=>{},close(){},
+    }
+  }
+  const {turnId}=await send(id,'wait')
+  const latest=async()=>(await run('session',{id})).turns.at(-1)
+  const approvalId=(await latest()).approvals[0].id
+  await run('stop',{id,turnId})
+  assert.equal((await latest()).stopping,true)
+  assert.equal((await latest()).status,'running')
+  assert.deepEqual((await latest()).approvals,[])
+  await assert.rejects(run('answer',{id,turnId,approvalId,allow:true}),{code:'stale'})
+  drop.reject(Error('disconnect'));await settle()
+  assert.equal((await latest()).status,'unknown')
+  await assert.rejects(run('resume',{id}),{code:'unknown'})
+  assert.equal(opens,1)
+  assert.deepEqual(answers,[])
+})
+
+test('A11: a late connection after disposal is closed without starting a native session',async()=>{
+  const {start,send,nexus}=setup()
+  const id=await start()
+  const opening=Promise.withResolvers(), connected=Promise.withResolvers(), calls=[]
+  nexus.drivers.codex=()=>{opening.resolve();return connected.promise}
+  const outcome=assert.rejects(send(id,'first'),{name:'AbortError'})
+  await opening.promise
+  nexus.dispose()
+  connected.resolve({start:()=>calls.push('start'),close:()=>calls.push('close')})
+  await outcome
+  assert.deepEqual(calls,['close'])
+})
+
+test('A11: a confirmed failure is terminal; an unrecognized result is not',async()=>{
+  for (const status of ['failed','unexpected']) {
+    const {start,send,nexus,run}=setup()
+    const id=await start()
+    nexus.drivers.codex=async()=>({start:async()=>({nativeId:'one'}),turn:async()=>({status}),close(){}})
+    await send(id,'first');await settle()
+    const {session,turns}=await run('session',{id})
+    assert.equal(turns[0].status,status==='failed'?'failed':'unknown')
+    assert.equal(!!session.readOnly,status!=='failed')
+  }
 })
 
 test('A6: per-turn capabilities, no stale, cross-session or double answers',async()=>{

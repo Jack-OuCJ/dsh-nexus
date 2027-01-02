@@ -1,4 +1,4 @@
-import { wire } from './wire.js'
+import { assistantTimeout, wire } from './wire.js'
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
 const terminal = new Set(['completed', 'interrupted', 'failed'])
@@ -59,7 +59,7 @@ export async function connect({ open, cwd, emit, signal }) {
     const id = ++next
     if (!send({ method, id, params })) return Promise.reject(failure('unknown'))
     const call = Promise.withResolvers()
-    call.timer = setTimeout(() => close(), 30_000)
+    call.timer = setTimeout(() => close(assistantTimeout()), 30_000)
     pending.set(id, call)
     return call.promise
   }
@@ -135,7 +135,7 @@ export async function connect({ open, cwd, emit, signal }) {
   async function turn({ text, model, effort, onId }) {
     if (!threadId) throw failure('history')
     if (current) throw failure('busy')
-    current = { streamed: new Set(), requests: new Map(), patches: new Map() }
+    current = { streamed: new Set(), requests: new Map(), patches: new Map(), finishedItems: new Set() }
     try {
       current.ready = request('turn/start', {
         threadId, input: [{ type: 'text', text, text_elements: [] }], model, effort,
@@ -171,38 +171,42 @@ export async function connect({ open, cwd, emit, signal }) {
 
   function approval(id, method, params) {
     const owner = current
+    if ((!nonempty(id) && !Number.isSafeInteger(id)) || owner?.requests.has(id)) throw failure('protocol')
     const matches = owner?.id && owner.id === params?.turnId && threadId === params.threadId
     const command = method === 'item/commandExecution/requestApproval'
     const patch = method === 'item/fileChange/requestApproval'
     let text
-    if (matches && !owner.stopping && params.itemId) {
-      if (command && !params.networkApprovalContext && params.cwd === cwd &&
-          typeof params.command === 'string' && params.command.trim()) text = `${cwd}\n${params.command}`
-      if (patch && !params.grantRoot) text = owner.patches.get(params.itemId)
+    if (matches && !owner.stopping && nonempty(params.itemId) && !owner.finishedItems.has(params.itemId)) {
+      // The app-server command is a complete command line, not an executable
+      // to combine with a second, unreviewed argument or permission payload.
+      if (command && params.networkApprovalContext == null && params.additionalPermissions == null &&
+          params.args == null && params.argv == null && params.cwd === cwd && nonempty(params.command)) {
+        text = `${cwd}\n${params.command}`
+      }
+      if (patch && params.grantRoot == null) text = owner.patches.get(params.itemId)
     }
     if (!text) {
       if (command || patch) send({ id, result: { decision: 'decline' } })
       else if (method === 'item/permissions/requestApproval') send({ id, result: { permissions: {} } })
       else send({ id, error: { code: -32601, message: 'Unsupported client method' } })
-      if (matches) emit({ type: 'tool', text: 'Codex: declined unsupported or unverifiable request' })
+      if (matches) emit({ type: 'tool', text: 'Codex: declined request; cannot verify the full command, file diff or permission scope' })
       return
     }
-    if (owner.requests.has(id)) return
     function answer(allow) {
-      if (current !== owner || owner.requests.get(id) !== answer) return
+      if (current !== owner || owner.requests.get(id)?.answer !== answer) return
       owner.requests.delete(id)
       const valid = !patch || text === owner.patches.get(params.itemId)
       send({ id, result: { decision: allow === true && valid ? 'accept' : 'decline' } })
     }
-    owner.requests.set(id, answer)
+    owner.requests.set(id, { answer, itemId: params.itemId })
     emit({ type: 'approval', text, answer })
   }
 
   function notify(method, params) {
     if (!current?.id || params?.threadId !== threadId) return
+    if (params.turnId != null && params.turnId !== current.id) return
     if (method === 'serverRequest/resolved') {
-      if (params.turnId != null && params.turnId !== current.id) return
-      const answer = current.requests.get(params.requestId)
+      const answer = current.requests.get(params.requestId)?.answer
       if (current.requests.delete(params.requestId)) emit({ type: 'revoked', answer })
       return
     }
@@ -227,6 +231,14 @@ export async function connect({ open, cwd, emit, signal }) {
     } else if (method === 'turn/diff/updated') {
       emit({ type: 'tool', text: params.diff })
     } else if (method === 'item/started' || method === 'item/completed') {
+      if (method === 'item/completed') {
+        current.finishedItems.add(item.id)
+        for (const [id, request] of current.requests) {
+          if (request.itemId !== item.id) continue
+          current.requests.delete(id)
+          emit({ type: 'revoked', answer: request.answer })
+        }
+      }
       if (item.type === 'agentMessage' && item.text && !current.streamed.has(item.id)) {
         emit({ type: 'text', text: item.text })
       } else if (item.type === 'commandExecution') {
@@ -234,9 +246,10 @@ export async function connect({ open, cwd, emit, signal }) {
       } else if (item.type === 'fileChange') {
         current.patches.delete(item.id)
         const changes = item.changes
-        if (changes?.length && changes.every(change => change.path && change.kind?.type && change.diff)) {
+        if (Array.isArray(changes) && changes.length && changes.every(change => nonempty(change?.path) &&
+            ['add', 'update', 'delete'].includes(change.kind?.type) && nonempty(change.diff))) {
           const text = changes.map(({ path, kind, diff }) => `${JSON.stringify({ path, kind })}\n${diff}`).join('\n')
-          if (method === 'item/started') current.patches.set(item.id, text)
+          if (method === 'item/started') current.patches.set(item.id, `${cwd}\n${text}`)
           emit({ type: 'tool', text: `${item.status}\n${text}` })
         }
       } else if (item.type === 'mcpToolCall') {

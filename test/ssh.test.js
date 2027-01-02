@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { text } from 'node:stream/consumers'
 import { test } from 'node:test'
 import { SSH } from '../ssh.js'
+import { Registry } from '../registry.js'
 import { endpoints } from './support/ssh.js'
 
 async function setup(t) {
@@ -60,6 +63,164 @@ test('H1: an effective username with spaces must never authenticate as its prefi
   const config = await readFile(configFile, 'utf8')
   await writeFile(configFile, config.replace('User fixture', 'User "fixture other"'))
   await assert.rejects(ssh.identify('studio'), { code: 'auth' })
+})
+
+test('SSH authentication survives a CMD command failure; unknown systems never report assistant errors', async t => {
+  const { ssh, studio } = await setup(t)
+  const attempts = []
+  studio.replay = (command, channel) => {
+    attempts.push(command)
+    channel.stderr.write('PRIVATE command not found')
+    channel.exit(1)
+    channel.end()
+  }
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  assert.equal(typeof host.identity, 'string')
+  await assert.rejects(ssh.environment(host), { code: 'environment', message: 'SSH: environment' })
+  assert.ok(!attempts.includes('true'))
+  studio.replay = null
+  const env = await ssh.environment(host)
+  assert.equal(env.platform, process.platform)
+  assert.equal(env.shell, '/bin/sh')
+  await assert.rejects(ssh.environment({ ...host, identity: 'changed' }), { code: 'identity' })
+})
+
+test('SSH errors and cancellation stop detection before the next interpreter', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  let attempts = 0
+  for (const [code, message] of [['timeout', 'Connection timed out'], ['auth', 'Permission denied'], ['host-key', 'Host key verification failed']]) {
+    studio.replay = (_, channel) => {
+      attempts++
+      channel.stderr.write('PRIVATE: ' + message)
+      channel.exit(255)
+      channel.end()
+    }
+    await assert.rejects(ssh.environment(host), { code, message: `SSH: ${code}`, ...(code === 'timeout' && { stage: 'ssh' }) })
+  }
+  const controller = new AbortController()
+  const reason = Object.assign(new Error('cancelled'), { code: 'closed' })
+  studio.replay = () => {
+    attempts++
+    controller.abort(reason)
+  }
+  const { signal } = controller
+  await assert.rejects(ssh.environment(host, signal), e => e === reason)
+  await assert.rejects(ssh.identify(host.target, signal), e => e === reason)
+  await assert.rejects(ssh.version(host, 'codex', signal), e => e === reason)
+  await assert.rejects(ssh.list(host, '.', signal), e => e === reason)
+  await assert.rejects(ssh.canonical(host, '.', signal), e => e === reason)
+  assert.equal(attempts, 4)
+})
+
+test('SPEC-9: SSH 255 during version and interactive startup never becomes an assistant timeout', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  studio.replay = (_, channel) => {
+    channel.stderr.write('Connection timed out')
+    channel.exit(255)
+    channel.end()
+  }
+  const expected = { code: 'timeout', stage: 'ssh' }
+  await assert.rejects(ssh.version(host, 'codex'), expected)
+  const child = ssh.open(host, studio.project, 'codex', [])
+  child.stdin.end()
+  assert.equal(await text(child.stdout), '')
+  assert.deepEqual([child.startupError.code, child.startupError.stage], ['timeout', 'ssh'])
+})
+
+test('STD-7: a started CLI exiting 255 cannot report an SSH failure from its own stderr', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  await writeFile(join(studio.bin, 'codex'), '#!/bin/sh\necho "operation timed out" >&2\nexit 255\n', { mode: 0o700 })
+  await assert.rejects(ssh.version(host, 'codex'), { code: 'unknown', message: 'SSH: unknown' })
+  const data = { hosts: [], projects: [], sessions: [] }
+  const codex = t.mock.fn()
+  const registry = new Registry({ data, ssh, drivers: { codex }, save() {} })
+  t.after(() => registry.dispose())
+  await registry.dispatch({ op: 'saveHost', target: host.target, name: 'Studio' })
+  assert.equal(data.hosts[0].connection, 'ready')
+  assert.deepEqual(data.hosts[0].assistants.codex, { status: 'unknown' })
+  assert.equal(codex.mock.callCount(), 0)
+})
+
+test('SPEC-6: a stalled command preserves its stage; SSH and assistant timeouts stay timeout', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  let windows = false
+  studio.replay = (command, channel) => {
+    if (!windows || command.startsWith('cmd.exe /d /c powershell.exe ')) return // stall until execFile times out
+    const cmd = 'cmd.exe /d /c echo '
+    if (command.startsWith(cmd)) {
+      channel.write(command.slice(cmd.length).replace('%OS%', 'Windows_NT') + '\r\n')
+      channel.exit(0)
+    } else channel.exit(1)
+    channel.end()
+  }
+  // Shorten only the stalled command's deadline, preserving real OpenSSH
+  // exit/error behavior and the normal deadline for intermediate probes.
+  const { execFile } = childProcess
+  t.mock.method(childProcess, 'execFile', (binary, args, options, callback) => {
+    const stall = !windows || args.at(-1).startsWith('cmd.exe /d /c powershell.exe ')
+    return execFile(binary, args, stall ? { ...options, timeout: 100 } : options, callback)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  await assert.rejects(ssh.identify(host.target), { code: 'timeout', stage: 'ssh' })
+  await assert.rejects(ssh.version(host, 'codex'), { code: 'timeout', stage: 'assistants' })
+  await assert.rejects(ssh.environment(host), { code: 'environment' })
+  await assert.rejects(ssh.canonical(host, '.'), { code: 'path' })
+  windows = true
+  await assert.rejects(ssh.environment(host), { code: 'powershell' })
+})
+
+test('POSIX login output is never a path, version, protocol frame or evidence that the assistant launched', async t => {
+  const { ssh, studio } = await setup(t)
+  studio.replay = (_, channel) => {
+    channel.write('{"method":"banner"}\r\n')
+    return false // continue through the real fixture shell
+  }
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  host.environment = await ssh.environment(host)
+  assert.equal(await ssh.canonical(host, '.'), studio.home)
+  assert.deepEqual(await ssh.list(host, studio.project), [])
+  await writeFile(join(studio.bin, 'codex'), '#!/bin/sh\necho codex-1.0\n', { mode: 0o700 })
+  assert.equal(await ssh.version(host, 'codex'), 'codex-1.0')
+  const started = ssh.open(host, studio.project, 'codex', [])
+  started.stdin.end()
+  assert.equal(await text(started.stdout), 'codex-1.0\n')
+  assert.equal(started.startupError, undefined)
+  for (const [path, code] of [[studio.project, 'missing'], [join(studio.home, 'gone'), 'path']]) {
+    const child = ssh.open(host, path, 'agy', [])
+    child.stdin.end()
+    assert.equal(await text(child.stdout), '')
+    assert.equal(child.startupError?.code, code)
+  }
+})
+
+test('An invalid UTF-8 path may not silently become a different, replacement-character path', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  studio.replay = (command, channel) => {
+    const marker = command.match(/nexus-[\da-f-]{36}-ok/)[0]
+    channel.write(marker + '\n/project-')
+    channel.write(Buffer.from([0xff, 10]))
+    channel.exit(0)
+    channel.end()
+  }
+  await assert.rejects(ssh.canonical(host, '.'), { code: 'path' })
+})
+
+test('Loss of the verified shell does not mark an assistant missing', async t => {
+  const { ssh, studio } = await setup(t)
+  const host = { target: studio.target, identity: await ssh.identify(studio.target) }
+  host.environment = await ssh.environment(host)
+  studio.replay = (_, channel) => {
+    channel.exit(127)
+    channel.end()
+  }
+  await assert.rejects(ssh.canonical(host, '.'), { code: 'environment' })
+  await assert.rejects(ssh.version(host, 'codex'), { code: 'environment' })
 })
 
 test('A7: Claude resume cannot run previously deferred tools', async t => {

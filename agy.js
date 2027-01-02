@@ -1,7 +1,9 @@
-import { wire } from './wire.js'
+import { isDeepStrictEqual } from 'node:util'
+import { assistantTimeout, wire } from './wire.js'
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
 const failure = code => Object.assign(new Error(`agy: ${code}`), { code })
+const terminal = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error'])
 
 // ACP titles and descriptions are free text. Only accept operations whose
 // complete arguments can be reviewed; decline mixed or opaque payloads.
@@ -103,8 +105,10 @@ export async function connect({ open, cwd, emit, signal }) {
     const id = ++next
     if (!send({ jsonrpc: '2.0', id, method, params })) throw failure('unknown')
     pending = { ...Promise.withResolvers(), id, method }
-    if (method === 'session/prompt') pending.requests = new Map()
-    else pending.timer = setTimeout(() => close(), 30_000)
+    if (method === 'session/prompt') {
+      pending.requests = new Map()
+      pending.finishedCalls = new Set()
+    } else pending.timer = setTimeout(() => close(assistantTimeout()), 30_000)
     return pending.promise
   }
 
@@ -231,6 +235,8 @@ export async function connect({ open, cwd, emit, signal }) {
       send({ jsonrpc: '2.0', id, result: { outcome } })
     }
     if (!owner?.requests || owner.stopping || params?.sessionId !== sessionId) return reply()
+    if (terminal.has(toolCall?.status)) invalidate(toolCall.toolCallId, true)
+    if (owner.finishedCalls.has(toolCall?.toolCallId)) return reply()
     if (!nonempty(yes) || !nonempty(toolCall?.toolCallId) || !reviewable(toolCall)) {
       emit({ type: 'tool', text: 'agy: declined unverifiable or non-single-use permission' })
       return reply()
@@ -240,8 +246,19 @@ export async function connect({ open, cwd, emit, signal }) {
       owner.requests.delete(id)
       reply(allow === true ? yes : no)
     }
-    owner.requests.set(id, { toolCallId: toolCall.toolCallId, answer })
+    owner.requests.set(id, { toolCallId: toolCall.toolCallId, rawInput: toolCall.rawInput, answer })
     emit({ type: 'approval', text: `${cwd}\n${JSON.stringify(toolCall)}`, answer })
+  }
+
+  function invalidate(toolCallId, finished, rawInput) {
+    if (finished) pending.finishedCalls.add(toolCallId)
+    for (const [id, request] of pending.requests) {
+      if (request.toolCallId !== toolCallId) continue
+      if (!finished && (rawInput === undefined || isDeepStrictEqual(rawInput, request.rawInput))) continue
+      pending.requests.delete(id)
+      emit({ type: 'revoked', answer: request.answer })
+      if (!finished) send({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'cancelled' } } })
+    }
   }
 
   function update({ sessionUpdate, content, toolCallId, title, status, rawInput, rawOutput, configOptions }) {
@@ -255,13 +272,7 @@ export async function connect({ open, cwd, emit, signal }) {
     } else if (sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
       emit({ type: 'text', text: content.text })
     } else if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
-      if (['completed', 'failed', 'cancelled', 'canceled', 'error'].includes(status)) {
-        for (const [id, request] of pending.requests) {
-          if (request.toolCallId !== toolCallId) continue
-          pending.requests.delete(id)
-          emit({ type: 'revoked', answer: request.answer })
-        }
-      }
+      invalidate(toolCallId, terminal.has(status), rawInput)
       const parts = [toolCallId, title, status, JSON.stringify(rawInput), JSON.stringify(rawOutput)]
       for (const item of content ?? []) {
         if (item.type === 'content') parts.push(item.content?.text)
@@ -283,7 +294,8 @@ export async function connect({ open, cwd, emit, signal }) {
     const total = result.usage?.totalTokens ?? result.usage?.total_tokens
     if (Number.isFinite(total)) emit({ type: 'usage', text: `agy: ${total} tokens` })
     const stopped = ['cancelled', 'canceled'].includes(result.stopReason)
-    if (!stopped && (result.stopReason !== 'end_turn' || result.error)) {
+    const failed = ['refusal', 'max_tokens', 'max_turn_requests'].includes(result.stopReason)
+    if ((!stopped && !failed && result.stopReason !== 'end_turn') || result.error) {
       close()
       throw failure('unknown')
     }
@@ -291,7 +303,7 @@ export async function connect({ open, cwd, emit, signal }) {
       close()
       throw failure('rejected')
     }
-    return { status: stopped ? 'stopped' : 'completed', ...selection }
+    return { status: stopped ? 'stopped' : failed ? 'failed' : 'completed', ...selection }
   }
 
   async function interrupt() {
